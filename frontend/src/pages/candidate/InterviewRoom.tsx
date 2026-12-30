@@ -659,7 +659,7 @@ function InterviewResult() {
     const doc = new jsPDF({ unit: "mm", format: "a4" });
     const pageWidth = doc.internal.pageSize.getWidth();
     const margin = 14;
-    const contentWidth = pageWidth - margin * 2;
+    
 
     const safeText = (value: unknown, fallback = "Not available") =>
       value === null || value === undefined || String(value).trim() === ""
