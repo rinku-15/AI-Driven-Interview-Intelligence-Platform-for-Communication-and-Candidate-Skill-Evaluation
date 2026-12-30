@@ -1,3 +1,4 @@
+
 import {
   BrowserRouter,
   Routes,
@@ -9,6 +10,8 @@ import Login from "./pages/auth/Login";
 import Register from "./pages/auth/Register";
 
 import CandidateDashboard from "./pages/candidate/CandidateDashboard";
+import CandidateAnalytics from "./pages/candidate/CandidateAnalytics";
+
 import RecruiterDashboard from "./pages/recruiter/RecruiterDashboard";
 import AdminDashboard from "./pages/admin/AdminDashboard";
 
@@ -83,6 +86,16 @@ function App() {
           element={
             <ProtectedRoute allowedRoles={["candidate"]}>
               <CandidateDashboard />
+            </ProtectedRoute>
+          }
+        />
+
+        {/* Candidate Performance Analytics */}
+        <Route
+          path="/candidate/analytics"
+          element={
+            <ProtectedRoute allowedRoles={["candidate"]}>
+              <CandidateAnalytics />
             </ProtectedRoute>
           }
         />

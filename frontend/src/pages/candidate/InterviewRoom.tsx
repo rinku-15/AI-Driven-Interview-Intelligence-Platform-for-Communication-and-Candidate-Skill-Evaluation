@@ -1,1837 +1,2476 @@
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate, Link } from "react-router-dom";
-
+import { useEffect, useRef, useState } from "react";
 import {
-  createInterviewSession,
-  updateInterviewSession,
-  uploadInterviewRecording,
-  type GenerateInterviewQuestionsResponse,
-} from "../../api/interview";
-
-import {
-  getInterviewMediaStream,
-  clearInterviewMediaStream,
-} from "../../utils/interviewMedia";
+  useLocation,
+  useNavigate,
+  Link,
+  useSearchParams,
+} from "react-router-dom";
 
 import {
   ArrowLeft,
-  ArrowRight,
-  BrainCircuit,
   CheckCircle2,
-  Flag,
-  ShieldCheck,
-  Camera,
-  CameraOff,
-  Mic,
-  MicOff,
-  Video,
+  Circle,
+  ClipboardCheck,
+  BrainCircuit,
+  RotateCcw,
+  Home,
   Loader2,
-  Clock,
-  Lock,
+  AlertCircle,
+  Sparkles,
+  TrendingUp,
+  Lightbulb,
+  Download,
 } from "lucide-react";
+import { jsPDF } from "jspdf";
+import autoTable from "jspdf-autotable";
 
-// Time allocation for each question.
-const getQuestionTime = (difficulty?: string) => {
-  switch (difficulty?.toLowerCase()) {
-    case "easy":
-      return 60;
-    case "medium":
-      return 120;
-    case "hard":
-      return 180;
-    default:
-      return 120;
-  }
+import type {
+  GenerateInterviewQuestionsResponse,
+  InterviewEvaluationResponse,
+  CommunicationAnalysisResponse,
+  VideoAnalysisResponse,
+} from "../../api/interview";
+
+import {
+  evaluateInterviewAnswers,
+  getInterviewSession,
+  analyzeInterviewCommunication,
+  analyzeInterviewVideo,
+} from "../../api/interview";
+
+/* ==========================================
+   ADDITIONAL ANALYSIS TYPES
+========================================== */
+
+interface AudioAnalysisResponse {
+  status: "success" | "unavailable" | "failed";
+  audio_duration_seconds?: number;
+  sample_rate?: number;
+  channels?: number;
+  speech_duration_seconds?: number;
+  total_silence_seconds?: number;
+  silence_percentage?: number;
+  total_internal_pauses?: number;
+  long_pause_count?: number;
+  average_internal_pause_seconds?: number;
+  transcript_word_count?: number | null;
+  speaking_rate_wpm?: number | null;
+
+  internal_pause_details?: {
+    start_seconds: number;
+    end_seconds: number;
+    duration_seconds: number;
+  }[];
+
+  long_pause_details?: {
+    start_seconds: number;
+    end_seconds: number;
+    duration_seconds: number;
+  }[];
+
+  limitations?: string[];
+  message?: string;
+}
+
+interface VideoAnalysisExtended extends VideoAnalysisResponse {
+  detected_frames?: number;
+  visual_indicators?: {
+    eye_gaze_proxy?: Record<string, unknown>;
+    facial_blendshape_indicators?: Record<string, number>;
+    facial_samples_analyzed?: number;
+  };
+}
+
+interface InterviewResultState {
+  interview: GenerateInterviewQuestionsResponse;
+  answers: Record<number, string>;
+  sessionId: number;
+}
+
+type SavedSession = Awaited<
+  ReturnType<typeof getInterviewSession>
+>;
+
+type PersistedInterviewEvaluation = NonNullable<
+  SavedSession["evaluation"]
+>;
+
+/* ==========================================
+   MAIN COMPONENT
+========================================== */
+
+const normalizeCommunicationAnalysis = (response: any) => {
+  const data = response?.communication_analysis ?? response ?? {};
+  const feedback = data.ai_feedback ?? {};
+
+  const toNumber = (value: unknown, fallback = 0): number => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+
+  const toFeedbackText = (value: unknown): string => {
+    if (Array.isArray(value)) return value.join(" ");
+    return typeof value === "string" ? value : "";
+  };
+
+  return {
+    ...data,
+    communication_score:
+      data.communication_score == null
+        ? null
+        : toNumber(data.communication_score),
+    total_words: toNumber(data.total_words),
+    filler_count: toNumber(
+      data.total_filler_words ?? data.filler_count
+    ),
+    filler_percentage: toNumber(data.filler_percentage),
+    vocabulary_variety: toNumber(data.vocabulary_variety),
+    filler_words:
+      data.filler_breakdown ?? data.filler_words ?? {},
+    strengths: data.strengths ?? [],
+    suggestions: data.suggestions ?? [],
+    grammar_feedback: toFeedbackText(
+      feedback.grammar_feedback ?? data.grammar_feedback
+    ),
+    clarity_feedback: toFeedbackText(
+      feedback.clarity_feedback ?? data.clarity_feedback
+    ),
+    improved_expressions:
+      feedback.improved_expression ??
+      data.improved_expressions ??
+      [],
+    overall_feedback:
+      feedback.overall_feedback ??
+      data.overall_feedback ??
+      "",
+  };
 };
 
-// Convert seconds into MM:SS.
-const formatTime = (seconds: number) => {
-  const safeSeconds = Math.max(0, seconds);
-  const minutes = Math.floor(safeSeconds / 60);
-  const remainingSeconds = safeSeconds % 60;
+const normalizeInterviewEvaluation = (
+  data: PersistedInterviewEvaluation | null
+): InterviewEvaluationResponse | null => {
+  if (!data) return null;
 
-  return `${String(minutes).padStart(2, "0")}:${String(
-    remainingSeconds
-  ).padStart(2, "0")}`;
+  return {
+    ...data,
+    overall_score: data.overall_score ?? 0,
+    rating: data.rating ?? "Needs Improvement",
+    category_scores: {
+      communication: data.category_scores?.communication ?? 0,
+      confidence: data.category_scores?.confidence ?? null,
+      technical_relevance:
+        data.category_scores?.technical_relevance ?? 0,
+      professionalism: data.category_scores?.professionalism ?? 0,
+    },
+    question_evaluations: data.question_evaluations ?? [],
+    skill_wise_scores: data.skill_wise_scores ?? {},
+    overall_strengths: data.overall_strengths ?? [],
+    areas_to_improve: data.areas_to_improve ?? [],
+    recommendations: data.recommendations ?? [],
+  };
 };
 
-function InterviewRoom() {
+
+function InterviewResult() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  const interview =
-    location.state?.interview as
-      | GenerateInterviewQuestionsResponse
-      | undefined;
+  const [searchParams] = useSearchParams();
 
-  const questions = interview?.questions ?? [];
-  const totalQuestions = questions.length;
+  const fromHistory = searchParams.get("from") === "history";
 
-  // Calculate question time limits.
-  const questionTimeLimits = useMemo(() => {
-    return questions.map((question) =>
-      getQuestionTime(question.difficulty || interview?.difficulty)
-    );
-  }, [interview?.difficulty, questions]);
+  const result = location.state as InterviewResultState | null;
 
-  // Overall time = total question time + 2 minutes buffer.
-  const totalInterviewSeconds = useMemo(() => {
-    return (
-      questionTimeLimits.reduce((total, time) => total + time, 0) + 120
-    );
-  }, [questionTimeLimits]);
+  const urlSessionId = Number(searchParams.get("sessionId"));
 
-  // Question and manually typed answer states.
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [answers, setAnswers] = useState<Record<number, string>>({});
+  const sessionId =
+    Number.isInteger(urlSessionId) && urlSessionId > 0
+      ? urlSessionId
+      : result?.sessionId;
 
-  // Spoken transcripts are stored separately from typed answers.
-  const [spokenTranscripts, setSpokenTranscripts] = useState<
-    Record<number, string>
-  >({});
+  /* ==========================================
+     MAIN STATES
+  ========================================== */
 
-  const [interimTranscript, setInterimTranscript] = useState("");
+  const [evaluation, setEvaluation] =
+    useState<InterviewEvaluationResponse | null>(null);
 
-  const spokenTranscriptsRef = useRef<Record<number, string>>({});
+  const [isEvaluating, setIsEvaluating] = useState(false);
+  const [evaluationError, setEvaluationError] = useState("");
 
-  const [questionRemainingTimes, setQuestionRemainingTimes] = useState<
-    number[]
-  >([]);
+  const [communicationAnalysis, setCommunicationAnalysis] =
+    useState<CommunicationAnalysisResponse | null>(null);
 
-  const [overallRemainingTime, setOverallRemainingTime] = useState(0);
-
-  const [timersReady, setTimersReady] = useState(false);
-  const [timerWarning, setTimerWarning] = useState(false);
-  const [timerFinished, setTimerFinished] = useState(false);
-
-  const [lockedQuestions, setLockedQuestions] = useState<number[]>([]);
-
-  const [showFinishConfirmation, setShowFinishConfirmation] =
+  const [isAnalyzingCommunication, setIsAnalyzingCommunication] =
     useState(false);
 
-  // Session states.
-  const [sessionId, setSessionId] = useState<number | null>(null);
-  const [sessionError, setSessionError] = useState("");
-  const [isSaving, setIsSaving] = useState(false);
-  const [isUploadingRecording, setIsUploadingRecording] = useState(false);
+  const [communicationError, setCommunicationError] = useState("");
 
-  const sessionCreationStarted = useRef(false);
-  const finishStartedRef = useRef(false);
-  const autoSubmitAttemptedRef = useRef(false);
+  const [videoAnalysis, setVideoAnalysis] =
+    useState<VideoAnalysisExtended | null>(null);
 
-  const answersRef = useRef<Record<number, string>>({});
-  const currentIndexRef = useRef(currentIndex);
+  const [isAnalyzingVideo, setIsAnalyzingVideo] = useState(false);
+  const [videoAnalysisError, setVideoAnalysisError] = useState("");
 
-  const questionRemainingTimesRef = useRef<number[]>([]);
-  const overallRemainingTimeRef = useRef(0);
+  const [audioAnalysis, setAudioAnalysis] =
+    useState<AudioAnalysisResponse | null>(null);
 
-  const lockedQuestionsRef = useRef<Set<number>>(new Set());
+  const [savedSession, setSavedSession] =
+    useState<SavedSession | null>(null);
 
-  const timerFinishRef = useRef<(() => void) | null>(null);
-  const autoAdvanceTimeoutRef = useRef<number | null>(null);
+  const [isLoadingSession, setIsLoadingSession] = useState(true);
 
-  // Camera and microphone states.
-  const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
-  const [cameraEnabled, setCameraEnabled] = useState(false);
-  const [micEnabled, setMicEnabled] = useState(false);
-  const [deviceError, setDeviceError] = useState("");
+  /* ==========================================
+     PREVENT DUPLICATE API CALLS
+  ========================================== */
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const hasStartedEvaluation = useRef(false);
+  const hasStartedCommunicationAnalysis = useRef(false);
+  const hasStartedVideoAnalysis = useRef(false);
 
-  // Recording states.
-  const [isRecording, setIsRecording] = useState(false);
-  const [isPaused, setIsPaused] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const [recordingUrl, setRecordingUrl] = useState<string | null>(null);
-  const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null);
-
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordingChunksRef = useRef<Blob[]>([]);
-
-  // Keep the final Blob in a ref.
-  // This avoids depending on asynchronous React state updates.
-  const recordedBlobRef = useRef<Blob | null>(null);
-
-  // Interview and speech recognition states.
-  const [isInterviewStarted, setIsInterviewStarted] = useState(false);
-  const [speechStatus, setSpeechStatus] = useState("Not started");
-  const [speechError, setSpeechError] = useState("");
-
-  const recognitionRef = useRef<any>(null);
-  const recognitionShouldRunRef = useRef(false);
-  const finalTranscriptRef = useRef("");
-
-  const cleanupTimerRef = useRef<number | null>(null);
-
-  // Keep refs updated.
-  useEffect(() => {
-    currentIndexRef.current = currentIndex;
-  }, [currentIndex]);
+  /* ==========================================
+     LOAD SAVED INTERVIEW SESSION
+  ========================================== */
 
   useEffect(() => {
-    answersRef.current = answers;
-  }, [answers]);
+    let isMounted = true;
 
-  useEffect(() => {
-    spokenTranscriptsRef.current = spokenTranscripts;
-  }, [spokenTranscripts]);
-
-  // Check whether a question is locked.
-  const isQuestionLocked = (index: number) => {
-    return (
-      lockedQuestionsRef.current.has(index) ||
-      (questionRemainingTimesRef.current[index] ?? 0) <= 0
-    );
-  };
-
-  // Find the next available, unlocked question.
-  const findNextAvailableQuestion = (fromIndex: number) => {
-    for (let index = fromIndex + 1; index < totalQuestions; index++) {
-      if (!isQuestionLocked(index)) {
-        return index;
+    const loadSession = async () => {
+      if (!sessionId) {
+        setEvaluationError("Interview session ID not found.");
+        setIsLoadingSession(false);
+        return;
       }
-    }
 
-    for (let index = 0; index <= fromIndex; index++) {
-      if (!isQuestionLocked(index)) {
-        return index;
-      }
-    }
-
-    return -1;
-  };
-
-  // Find the previous available, unlocked question.
-  const findPreviousAvailableQuestion = (fromIndex: number) => {
-    for (let index = fromIndex - 1; index >= 0; index--) {
-      if (!isQuestionLocked(index)) {
-        return index;
-      }
-    }
-
-    return -1;
-  };
-
-  // Initialize question and overall timers.
-  useEffect(() => {
-    if (!questions.length) return;
-
-    const times = [...questionTimeLimits];
-
-    questionRemainingTimesRef.current = times;
-    overallRemainingTimeRef.current = totalInterviewSeconds;
-
-    lockedQuestionsRef.current = new Set();
-
-    setQuestionRemainingTimes(times);
-    setOverallRemainingTime(totalInterviewSeconds);
-    setLockedQuestions([]);
-
-    setTimerWarning(false);
-    setTimerFinished(false);
-    setTimersReady(true);
-  }, [questionTimeLimits, totalInterviewSeconds, questions.length]);
-
-  // Create interview session.
-  useEffect(() => {
-    if (!interview || !interview.questions?.length) return;
-    if (sessionCreationStarted.current) return;
-
-    sessionCreationStarted.current = true;
-
-    const startSession = async () => {
       try {
-        const session = await createInterviewSession({
-          interview_type: interview.question_type,
-          difficulty: interview.difficulty,
-          questions: interview.questions,
-        });
+        const session = await getInterviewSession(sessionId);
 
-        setSessionId(session.id);
-        console.log("Interview session created:", session.id);
+        if (!isMounted) return;
+
+        setSavedSession(session);
+
+        if (session.evaluation) {
+          const savedEvaluation = session.evaluation as
+            PersistedInterviewEvaluation & {
+              communication_analysis?: CommunicationAnalysisResponse;
+              video_analysis?: VideoAnalysisExtended;
+              audio_analysis?: AudioAnalysisResponse;
+            };
+
+          const hasAnswerEvaluation = Boolean(
+            savedEvaluation.category_scores &&
+            Array.isArray(savedEvaluation.question_evaluations)
+          );
+
+          if (hasAnswerEvaluation) {
+            const normalizedEvaluation =
+              normalizeInterviewEvaluation(session.evaluation);
+
+            if (normalizedEvaluation) {
+              setEvaluation(normalizedEvaluation);
+            }
+          }
+
+          if (savedEvaluation.communication_analysis) {
+            setCommunicationAnalysis(
+              normalizeCommunicationAnalysis(
+                savedEvaluation.communication_analysis
+              )
+            );
+          }
+
+          if (savedEvaluation.video_analysis) {
+            setVideoAnalysis(savedEvaluation.video_analysis);
+          }
+
+          if (savedEvaluation.audio_analysis) {
+            setAudioAnalysis(savedEvaluation.audio_analysis);
+          }
+        }
       } catch (error: any) {
-        console.error("Session creation failed:", error);
+        console.error("Failed to fetch interview session:", error);
 
-        setSessionError(
-          error.response?.data?.detail ||
-            error.message ||
-            "Failed to create interview session."
+        if (!isMounted) return;
+
+        setEvaluationError(
+          error?.response?.data?.detail ||
+          error?.message ||
+          "Failed to load interview result."
         );
+      } finally {
+        if (isMounted) {
+          setIsLoadingSession(false);
+        }
       }
     };
 
-    startSession();
-  }, [interview]);
+    loadSession();
 
-  // Start automatic recording using the already granted stream.
-  const startRecordingWithStream = (stream: MediaStream) => {
-    if (!window.MediaRecorder) {
-      setDeviceError("Recording is not supported in this browser.");
+    return () => {
+      isMounted = false;
+    };
+  }, [sessionId]);
+
+  /* ==========================================
+     RESTORE INTERVIEW AND ANSWERS
+  ========================================== */
+
+  const interview =
+    result?.interview ||
+    (savedSession
+      ? {
+        message: "Interview session restored",
+        candidate_id: savedSession.candidate_id,
+        resume_id: 0,
+        difficulty: savedSession.difficulty as
+          | "easy"
+          | "medium"
+          | "hard",
+        question_type: savedSession.interview_type as
+          | "technical"
+          | "behavioral"
+          | "mixed",
+        total_questions: savedSession.questions?.length || 0,
+        questions: savedSession.questions || [],
+      }
+      : undefined);
+
+  const answers =
+    result?.answers ||
+    (savedSession?.answers
+      ? Object.fromEntries(
+        savedSession.answers.map((item) => [
+          item.question_number - 1,
+          item.answer?.trim() || item.spoken_transcript?.trim() || "",
+        ])
+      )
+      : {});
+
+  const totalQuestions = interview?.questions.length || 0;
+
+  const answeredQuestions = interview
+    ? interview.questions.filter(
+      (_, index) => (answers[index] || "").trim().length > 0
+    ).length
+    : 0;
+
+  const unansweredQuestions = totalQuestions - answeredQuestions;
+
+  /* ==========================================
+     TECHNICAL ANSWER EVALUATION
+  ========================================== */
+
+  const runEvaluation = async () => {
+    if (!interview || !sessionId) {
+      setEvaluationError(
+        "Interview session not found. Please try again."
+      );
       return;
     }
 
-    if (
-      mediaRecorderRef.current &&
-      mediaRecorderRef.current.state !== "inactive"
-    ) {
-      return;
-    }
+    setIsEvaluating(true);
+    setEvaluationError("");
 
     try {
-      const mimeTypes = [
-        "video/webm;codecs=vp9,opus",
-        "video/webm;codecs=vp8,opus",
-        "video/webm",
-      ];
-
-      const supportedType = mimeTypes.find((type) =>
-        MediaRecorder.isTypeSupported(type)
-      );
-
-      const recorder = new MediaRecorder(
-        stream,
-        supportedType ? { mimeType: supportedType } : undefined
-      );
-
-      recordingChunksRef.current = [];
-
-      recordedBlobRef.current = null;
-
-      setRecordingSeconds(0);
-      setRecordedBlob(null);
-      setDeviceError("");
-
-      recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          recordingChunksRef.current.push(event.data);
-          console.log("Recording chunk received:", event.data.size);
-        }
+      const payload = {
+        session_id: sessionId,
+        questions: interview.questions.map((question, index) => ({
+          question_number: question.question_number ?? index + 1,
+          question: question.question,
+          category: question.category,
+          skill: question.skill || question.category || "General",
+          difficulty: (
+            question.difficulty ||
+            interview.difficulty ||
+            "medium"
+          ).toLowerCase() as "easy" | "medium" | "hard",
+          expected_answer_points:
+            question.expected_answer_points?.length
+              ? question.expected_answer_points
+              : [
+                "Provide a correct and relevant explanation of the concept.",
+              ],
+          answer: (
+            answers[index] ||
+            savedSession?.answers?.find(
+              (item) => item.question_number === (question.question_number ?? index + 1)
+            )?.spoken_transcript ||
+            ""
+          ).trim(),
+        })),
       };
 
-      recorder.onstop = () => {
-        const chunks = recordingChunksRef.current;
+      const response = await evaluateInterviewAnswers(payload);
 
-        if (chunks.length === 0) {
-          console.error("Recording failed: No data chunks received.");
-
-          recordedBlobRef.current = null;
-          setRecordedBlob(null);
-
-          setDeviceError(
-            "Recording did not capture any data. Please check your camera and microphone."
-          );
-
-          setIsRecording(false);
-          setIsPaused(false);
-          return;
-        }
-
-        const blob = new Blob(chunks, {
-          type: recorder.mimeType || "video/webm",
-        });
-
-        if (blob.size === 0) {
-          recordedBlobRef.current = null;
-          setRecordedBlob(null);
-
-          setDeviceError("Recording is empty. Please try again.");
-
-          setIsRecording(false);
-          setIsPaused(false);
-          return;
-        }
-
-        // Save synchronously in ref before updating React state.
-        recordedBlobRef.current = blob;
-
-        setRecordedBlob(blob);
-
-        setRecordingUrl((previousUrl) => {
-          if (previousUrl) {
-            URL.revokeObjectURL(previousUrl);
-          }
-
-          return URL.createObjectURL(blob);
-        });
-
-        setIsRecording(false);
-        setIsPaused(false);
-
-        console.log("Recording completed:", blob.size, "bytes");
-      };
-
-      recorder.onerror = (event) => {
-        console.error("MediaRecorder error:", event);
-
-        setDeviceError("An error occurred during recording.");
-
-        setIsRecording(false);
-        setIsPaused(false);
-      };
-
-      mediaRecorderRef.current = recorder;
-
-      recorder.start(1000);
-
-      setIsRecording(true);
-      setIsPaused(false);
-
-      console.log("Recording started:", recorder.mimeType);
+      setEvaluation(response);
     } catch (error: any) {
-      console.error("Recording start error:", error);
+      console.error("Interview evaluation error:", error);
 
-      setDeviceError(error.message || "Unable to start recording.");
-    }
-  };
+      const detail = error?.response?.data?.detail;
 
-  // Get the stream created on the Interview Setup page.
-  useEffect(() => {
-    if (!interview || !interview.questions?.length) return;
+      let errorMessage =
+        "Unable to evaluate your answers. Please try again.";
 
-    const stream = getInterviewMediaStream();
-
-    if (!stream || !stream.active) {
-      setDeviceError(
-        "Camera and microphone session not found. Please start the interview again."
-      );
-
-      navigate("/candidate/interview", { replace: true });
-      return;
-    }
-
-    mediaStreamRef.current = stream;
-    setMediaStream(stream);
-
-    const videoTrack = stream.getVideoTracks()[0];
-    const audioTrack = stream.getAudioTracks()[0];
-
-    const cameraOn =
-      !!videoTrack &&
-      videoTrack.enabled &&
-      videoTrack.readyState === "live";
-
-    const micOn =
-      !!audioTrack &&
-      audioTrack.enabled &&
-      audioTrack.readyState === "live";
-
-    setCameraEnabled(cameraOn);
-    setMicEnabled(micOn);
-
-    if (!cameraOn || !micOn) {
-      setDeviceError(
-        "Camera and microphone must both be available to start the interview."
-      );
-    }
-
-    setIsInterviewStarted(true);
-
-    startRecordingWithStream(stream);
-  }, [interview, navigate]);
-
-  // Attach the existing camera stream to the video preview.
-  useEffect(() => {
-    const video = videoRef.current;
-
-    if (!video) return;
-
-    if (mediaStream) {
-      video.srcObject = mediaStream;
-
-      void video.play().catch((error) => {
-        console.error("Video playback error:", error);
-      });
-    } else {
-      video.srcObject = null;
-    }
-  }, [mediaStream]);
-
-  // Cleanup media resources when leaving the room.
-  useEffect(() => {
-    if (cleanupTimerRef.current !== null) {
-      window.clearTimeout(cleanupTimerRef.current);
-      cleanupTimerRef.current = null;
-    }
-
-    return () => {
-      cleanupTimerRef.current = window.setTimeout(() => {
-        recognitionShouldRunRef.current = false;
-
-        try {
-          recognitionRef.current?.stop();
-        } catch {
-          // Recognition may already be stopped.
-        }
-
-        if (autoAdvanceTimeoutRef.current !== null) {
-          window.clearTimeout(autoAdvanceTimeoutRef.current);
-        }
-
-        const recorder = mediaRecorderRef.current;
-
-        if (
-          recorder &&
-          (recorder.state === "recording" ||
-            recorder.state === "paused")
-        ) {
-          recorder.stop();
-        }
-
-        mediaStreamRef.current?.getTracks().forEach((track) => {
-          track.stop();
-        });
-
-        mediaStreamRef.current = null;
-        mediaRecorderRef.current = null;
-
-        clearInterviewMediaStream();
-
-        console.log("Interview media resources cleaned up.");
-      }, 100);
-    };
-  }, []);
-
-  // Revoke old recording preview URL.
-  useEffect(() => {
-    return () => {
-      if (recordingUrl) {
-        URL.revokeObjectURL(recordingUrl);
-      }
-    };
-  }, [recordingUrl]);
-
-  // Camera toggle.
-  const handleToggleCamera = () => {
-    const stream = mediaStreamRef.current;
-
-    if (!stream) return;
-
-    const nextState = !cameraEnabled;
-
-    stream.getVideoTracks().forEach((track) => {
-      track.enabled = nextState;
-    });
-
-    setCameraEnabled(nextState);
-  };
-
-  // Microphone toggle.
-  const handleToggleMic = () => {
-    const stream = mediaStreamRef.current;
-
-    if (!stream) return;
-
-    const nextState = !micEnabled;
-
-    stream.getAudioTracks().forEach((track) => {
-      track.enabled = nextState;
-    });
-
-    setMicEnabled(nextState);
-
-    if (!nextState) {
-      recognitionShouldRunRef.current = false;
-
-      setInterimTranscript("");
-
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // Recognition may already be stopped.
+      if (typeof detail === "string") {
+        errorMessage = detail;
+      } else if (Array.isArray(detail)) {
+        errorMessage = detail
+          .map((item: any) => item.msg || JSON.stringify(item))
+          .join("; ");
+      } else if (detail) {
+        errorMessage = JSON.stringify(detail);
+      } else if (error?.message) {
+        errorMessage = error.message;
       }
 
-      setSpeechStatus("Microphone muted");
-    }
-  };
-
-  // Recording duration timer.
-  useEffect(() => {
-    if (!isRecording || isPaused) return;
-
-    const timer = window.setInterval(() => {
-      setRecordingSeconds((previous) => previous + 1);
-    }, 1000);
-
-    return () => window.clearInterval(timer);
-  }, [isRecording, isPaused]);
-
-  // Speech-to-text: captions only.
-  // Recognized speech is NEVER written into the answer textarea.
-  useEffect(() => {
-    if (
-      !isInterviewStarted ||
-      !micEnabled ||
-      !mediaStream ||
-      isQuestionLocked(currentIndex)
-    ) {
-      recognitionShouldRunRef.current = false;
-
-      setInterimTranscript("");
-
-      setSpeechStatus(micEnabled ? "Not started" : "Microphone muted");
-
-      return;
-    }
-
-    const SpeechRecognition =
-      (window as any).SpeechRecognition ||
-      (window as any).webkitSpeechRecognition;
-
-    if (!SpeechRecognition) {
-      setSpeechStatus("Not supported");
-
-      setSpeechError(
-        "Speech recognition is not supported in this browser. Please use Google Chrome."
-      );
-
-      return;
-    }
-
-    const questionIndex = currentIndex;
-
-    // Restore the saved transcript for this question.
-    finalTranscriptRef.current =
-      spokenTranscriptsRef.current[questionIndex] || "";
-
-    setInterimTranscript("");
-
-    const recognition = new SpeechRecognition();
-
-    recognitionRef.current = recognition;
-    recognitionShouldRunRef.current = true;
-
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = "en-US";
-
-    let restartTimer: number | undefined;
-
-    recognition.onstart = () => {
-      setSpeechStatus("Listening");
-      setSpeechError("");
-    };
-
-    recognition.onresult = (event: any) => {
-      if (
-        currentIndexRef.current !== questionIndex ||
-        isQuestionLocked(questionIndex) ||
-        finishStartedRef.current
-      ) {
-        return;
-      }
-
-      let interim = "";
-
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-        const transcript = result[0].transcript.trim();
-
-        if (result.isFinal && transcript) {
-          finalTranscriptRef.current = [
-            finalTranscriptRef.current,
-            transcript,
-          ]
-            .filter(Boolean)
-            .join(" ")
-            .trim();
-        } else if (transcript) {
-          interim += `${transcript} `;
-        }
-      }
-
-      // Save finalized spoken words separately.
-      const updatedTranscripts = {
-        ...spokenTranscriptsRef.current,
-        [questionIndex]: finalTranscriptRef.current,
-      };
-
-      spokenTranscriptsRef.current = updatedTranscripts;
-
-      setSpokenTranscripts(updatedTranscripts);
-
-      // Interim words are displayed only in the video captions.
-      setInterimTranscript(interim.trim());
-    };
-
-    recognition.onerror = (event: any) => {
-      console.error("Speech recognition error:", event.error);
-
-      if (event.error === "not-allowed") {
-        setSpeechError(
-          "Microphone permission is required for speech recognition."
-        );
-
-        setSpeechStatus("Permission denied");
-
-        recognitionShouldRunRef.current = false;
-      } else if (event.error === "no-speech") {
-        setSpeechStatus("Waiting for speech...");
-      } else if (event.error !== "aborted") {
-        setSpeechError(`Speech recognition error: ${event.error}`);
-      }
-    };
-
-    recognition.onend = () => {
-      if (
-        recognitionShouldRunRef.current &&
-        currentIndexRef.current === questionIndex &&
-        !finishStartedRef.current &&
-        !isQuestionLocked(questionIndex)
-      ) {
-        restartTimer = window.setTimeout(() => {
-          try {
-            recognition.start();
-          } catch (error) {
-            console.log("Recognition restart:", error);
-          }
-        }, 300);
-      } else {
-        setInterimTranscript("");
-        setSpeechStatus("Stopped");
-      }
-    };
-
-    try {
-      recognition.start();
-    } catch (error) {
-      console.error("Speech recognition start error:", error);
-
-      setSpeechError("Unable to start speech recognition.");
-    }
-
-    return () => {
-      recognitionShouldRunRef.current = false;
-
-      if (restartTimer) {
-        window.clearTimeout(restartTimer);
-      }
-
-      // Prevent the old recognition instance from restarting.
-      recognition.onend = null;
-
-      try {
-        recognition.stop();
-      } catch {
-        // Recognition may already be stopped.
-      }
-
-      if (recognitionRef.current === recognition) {
-        recognitionRef.current = null;
-      }
-
-      setInterimTranscript("");
-    };
-  }, [isInterviewStarted, currentIndex, micEnabled, mediaStream]);
-
-  // Stop recording and return the final Blob.
-  const stopRecordingAndWait = async (): Promise<Blob | null> => {
-    const recorder = mediaRecorderRef.current;
-
-    // If recording was already stopped, reuse the saved Blob.
-    if (!recorder || recorder.state === "inactive") {
-      return recordedBlobRef.current;
-    }
-
-    return new Promise<Blob | null>((resolve, reject) => {
-      const handleStop = () => {
-        const finalBlob = recordedBlobRef.current;
-
-        if (!finalBlob || finalBlob.size === 0) {
-          reject(
-            new Error(
-              "Recording could not be prepared. Please check your camera and microphone."
-            )
-          );
-
-          return;
-        }
-
-        resolve(finalBlob);
-      };
-
-      recorder.addEventListener("stop", handleStop, { once: true });
-
-      try {
-        recorder.stop();
-      } catch (error) {
-        recorder.removeEventListener("stop", handleStop);
-
-        reject(
-          new Error("Unable to stop the interview recording.")
-        );
-      }
-    });
-  };
-
-  // Update a question's manually typed answer.
-  const handleAnswerChange = (value: string) => {
-    if (isQuestionLocked(currentIndex) || timerFinished || isSaving) {
-      return;
-    }
-
-    const updated = {
-      ...answersRef.current,
-      [currentIndex]: value,
-    };
-
-    answersRef.current = updated;
-    setAnswers(updated);
-  };
-
-  // Previous available question.
-  const handlePrevious = () => {
-    if (timerFinished || isSaving || !timersReady) return;
-
-    const previousIndex = findPreviousAvailableQuestion(currentIndex);
-
-    if (previousIndex !== -1) {
-      setCurrentIndex(previousIndex);
-    }
-  };
-
-  // Next available question.
-  const handleNext = () => {
-    if (timerFinished || isSaving || !timersReady) return;
-
-    const nextIndex = findNextAvailableQuestion(currentIndex);
-
-    if (nextIndex !== -1 && nextIndex !== currentIndex) {
-      setCurrentIndex(nextIndex);
-    }
-  };
-
-  // Finish and save the interview.
-  const handleFinish = async () => {
-    if (finishStartedRef.current || isSaving) return;
-
-    if (!sessionId) {
-      setSessionError("Interview session is not ready. Please try again.");
-      return;
-    }
-
-    finishStartedRef.current = true;
-
-    setIsSaving(true);
-    setIsUploadingRecording(false);
-
-    setTimerFinished(true);
-    setTimerWarning(false);
-
-    setSessionError("");
-
-    recognitionShouldRunRef.current = false;
-
-    setInterimTranscript("");
-
-    if (autoAdvanceTimeoutRef.current !== null) {
-      window.clearTimeout(autoAdvanceTimeoutRef.current);
-      autoAdvanceTimeoutRef.current = null;
-    }
-
-    try {
-      // Stop speech recognition.
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // Recognition may already be stopped.
-      }
-
-      // Stop recording and wait for final Blob.
-      const finalRecordingBlob = await stopRecordingAndWait();
-
-      if (!finalRecordingBlob || finalRecordingBlob.size === 0) {
-        throw new Error(
-          "Interview recording is not available. Please check your camera and microphone before finishing."
-        );
-      }
-
-      // Upload recording first.
-      // Answers are not marked completed until upload succeeds.
-      setIsUploadingRecording(true);
-
-      console.log(
-        "Uploading interview recording:",
-        finalRecordingBlob.size,
-        "bytes"
-      );
-
-      const uploadResponse = await uploadInterviewRecording(
-        sessionId,
-        finalRecordingBlob
-      );
-
-      console.log(
-        "Recording uploaded successfully:",
-        uploadResponse
-      );
-
-      setIsUploadingRecording(false);
-
-      // Read the latest answers and transcripts.
-const latestAnswers = answersRef.current;
-const latestSpokenTranscripts = spokenTranscriptsRef.current;
-
-const evaluationAnswers: Record<number, string> = {};
-
-// Save typed answers and spoken transcripts separately.
-const formattedAnswers = questions.map((question, index) => {
-  const typedAnswer = (latestAnswers[index] || "").trim();
-
-  const spokenAnswer = (
-    latestSpokenTranscripts[index] || ""
-  ).trim();
-
-  // Typed answer has priority for AI evaluation.
-  const finalAnswer = typedAnswer || spokenAnswer;
-
-  evaluationAnswers[index] = finalAnswer;
-
-  return {
-    question_number: question.question_number,
-    answer: finalAnswer,
-    typed_answer: typedAnswer,
-    spoken_transcript: spokenAnswer,
-  };
-});
-      // Mark session completed only after recording upload succeeds.
-      await updateInterviewSession(sessionId, {
-        answers: formattedAnswers,
-        status: "completed",
-      });
-
-      console.log("Interview answers saved successfully.");
-
-      setShowFinishConfirmation(false);
-
-      // Navigate to result page.
-      navigate(`/candidate/interview/result?sessionId=${sessionId}`, {
-        state: {
-          interview,
-          answers: evaluationAnswers,
-          typedAnswers: latestAnswers,
-          spokenTranscripts: latestSpokenTranscripts,
-          sessionId,
-        },
-      });
-    } catch (error: any) {
-      console.error("Failed to finish interview:", error);
-
-      // Keep the Blob in memory so the user can retry uploading.
-      setIsUploadingRecording(false);
-
-      finishStartedRef.current = false;
-
-      setTimerFinished(false);
-
-      setSessionError(
-        error.response?.data?.detail ||
-          error.message ||
-          "Failed to save interview. Please try again."
-      );
+      setEvaluationError(errorMessage);
     } finally {
-      setIsSaving(false);
+      setIsEvaluating(false);
     }
   };
 
-  // Keep the latest finish handler available to timer callbacks.
+  /* ==========================================
+     COMMUNICATION ANALYSIS
+  ========================================== */
+
+  const runCommunicationAnalysis = async () => {
+    if (!sessionId || isAnalyzingCommunication) return;
+
+    if (hasStartedCommunicationAnalysis.current) return;
+
+    hasStartedCommunicationAnalysis.current = true;
+
+    setIsAnalyzingCommunication(true);
+    setCommunicationError("");
+
+    try {
+      const response =
+        await analyzeInterviewCommunication(sessionId);
+
+      setCommunicationAnalysis(
+        normalizeCommunicationAnalysis(response)
+      );
+    } catch (error: any) {
+      console.error("Communication analysis error:", error);
+
+      const detail = error?.response?.data?.detail;
+
+      setCommunicationError(
+        typeof detail === "string"
+          ? detail
+          : "Communication analysis could not be completed."
+      );
+
+      hasStartedCommunicationAnalysis.current = false;
+    } finally {
+      setIsAnalyzingCommunication(false);
+    }
+  };
+
+  /* ==========================================
+     VIDEO + AUDIO ANALYSIS
+  ========================================== */
+
+  const runVideoAnalysis = async () => {
+    if (!sessionId || isAnalyzingVideo) return;
+
+    if (hasStartedVideoAnalysis.current) return;
+
+    hasStartedVideoAnalysis.current = true;
+
+    setIsAnalyzingVideo(true);
+    setVideoAnalysisError("");
+
+    try {
+      const response = await analyzeInterviewVideo(sessionId);
+
+      const analysisResponse = response as typeof response & {
+        video_analysis: VideoAnalysisExtended;
+        audio_analysis?: AudioAnalysisResponse;
+      };
+
+      setVideoAnalysis(analysisResponse.video_analysis);
+
+      setAudioAnalysis(
+        analysisResponse.audio_analysis ?? null
+      );
+
+
+    } catch (error: any) {
+      console.error("Video/audio analysis error:", error);
+
+      const detail = error?.response?.data?.detail;
+
+      setVideoAnalysisError(
+        typeof detail === "string"
+          ? detail
+          : error?.message ||
+          "Video analysis could not be completed."
+      );
+
+      hasStartedVideoAnalysis.current = false;
+    } finally {
+      setIsAnalyzingVideo(false);
+    }
+  };
+
+  /* ==========================================
+     AUTOMATIC TECHNICAL EVALUATION
+  ========================================== */
+
   useEffect(() => {
-    timerFinishRef.current = () => {
-      void handleFinish();
+    if (isLoadingSession || !savedSession || !interview || !sessionId) {
+      return;
+    }
+
+    if (savedSession.status !== "completed") return;
+
+    const savedEvaluation = savedSession.evaluation;
+    const hasAnswerEvaluation = Boolean(
+      savedEvaluation?.category_scores &&
+      Array.isArray(savedEvaluation.question_evaluations)
+    );
+
+    if (hasAnswerEvaluation) {
+      const normalizedEvaluation =
+        normalizeInterviewEvaluation(savedEvaluation);
+
+      if (normalizedEvaluation) {
+        setEvaluation(normalizedEvaluation);
+      }
+      return;
+    }
+
+    if (hasStartedEvaluation.current) return;
+
+    hasStartedEvaluation.current = true;
+
+    runEvaluation();
+  }, [isLoadingSession, savedSession, interview, sessionId]);
+
+  /* ==========================================
+     AUTOMATIC COMMUNICATION ANALYSIS
+  ========================================== */
+
+  useEffect(() => {
+    if (isLoadingSession || !savedSession || !sessionId) return;
+
+    if (savedSession.status !== "completed") return;
+
+    const savedEvaluation = savedSession.evaluation as
+      | (InterviewEvaluationResponse & {
+        communication_analysis?: CommunicationAnalysisResponse;
+      })
+      | null;
+
+    if (savedEvaluation?.communication_analysis) {
+      setCommunicationAnalysis(
+        savedEvaluation.communication_analysis
+      );
+      return;
+    }
+
+    const hasSpokenTranscript = savedSession.answers?.some(
+      (item) =>
+        typeof item.spoken_transcript === "string" &&
+        item.spoken_transcript.trim().length > 0
+    );
+
+    if (!hasSpokenTranscript) return;
+
+    if (hasStartedCommunicationAnalysis.current) return;
+
+    runCommunicationAnalysis();
+  }, [isLoadingSession, savedSession, sessionId]);
+
+  /* ==========================================
+     AUTOMATIC VIDEO + AUDIO ANALYSIS
+  ========================================== */
+
+  useEffect(() => {
+  if (isLoadingSession || !savedSession || !sessionId) return;
+
+  if (savedSession.status !== "completed") return;
+
+  const savedEvaluation = savedSession.evaluation as
+    | (InterviewEvaluationResponse & {
+        video_analysis?: VideoAnalysisExtended;
+        audio_analysis?: AudioAnalysisResponse;
+      })
+    | null;
+
+  // Restore saved analysis data independently.
+  if (savedEvaluation?.video_analysis) {
+    setVideoAnalysis(savedEvaluation.video_analysis);
+  }
+
+  if (savedEvaluation?.audio_analysis) {
+    setAudioAnalysis(savedEvaluation.audio_analysis);
+  }
+
+  // Both analyses already exist, so no need to run again.
+  if (
+    savedEvaluation?.video_analysis &&
+    savedEvaluation?.audio_analysis
+  ) {
+    return;
+  }
+
+  // Prevent duplicate analysis requests.
+  if (hasStartedVideoAnalysis.current) return;
+
+  // Run analysis if either video or audio analysis is missing.
+  runVideoAnalysis();
+}, [isLoadingSession, savedSession, sessionId]);
+
+  /* ==========================================
+     SCORE HELPERS
+  ========================================== */
+
+  const getScoreColor = (score: number) => {
+    if (score >= 75) return "text-teal-700";
+    if (score >= 60) return "text-yellow-600";
+    return "text-orange-600";
+  };
+
+  const getScoreBarColor = (score: number) => {
+    if (score >= 75) return "bg-teal-600";
+    if (score >= 60) return "bg-yellow-500";
+    return "bg-orange-500";
+  };
+
+  const renderScoreBar = (score: number) => (
+    <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+      <div
+        className={`h-full rounded-full ${getScoreBarColor(score)}`}
+        style={{
+          width: `${Math.min(Math.max(score, 0), 100)}%`,
+        }}
+      />
+    </div>
+  );
+
+  /* ==========================================
+     DOWNLOAD INTERVIEW REPORT (PDF)
+  ========================================== */
+
+  const handleDownloadReport = () => {
+    const doc = new jsPDF({ unit: "mm", format: "a4" });
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const margin = 14;
+    const contentWidth = pageWidth - margin * 2;
+
+    const safeText = (value: unknown, fallback = "Not available") =>
+      value === null || value === undefined || String(value).trim() === ""
+        ? fallback
+        : String(value);
+
+    const getLastTableY = () =>
+      (doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable
+        ?.finalY ?? 49;
+
+    // Convert Markdown only for the exported PDF. The saved answer in the
+    // database and the on-screen answer are never modified.
+    const markdownToPdfText = (input: string) => {
+      const normalized = input
+        .replace(/\r\n?/g, "\n")
+        .replace(/\u00a0/g, " ")
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(/[\u201c\u201d]/g, '"')
+        .replace(/[\u2013\u2014]/g, "-")
+        .replace(/[\u2192\u2794]/g, " -> ")
+        .replace(/\u2022/g, "-")
+        .replace(/\u2026/g, "...");
+
+      const lines = normalized.split("\n");
+      const output: string[] = [];
+      let inCodeBlock = false;
+      let tableRows: string[][] = [];
+
+      const flushTable = () => {
+        if (!tableRows.length) return;
+        const headers = tableRows[0];
+        const dataRows = tableRows.slice(1);
+        dataRows.forEach((row) => {
+          const parts = row.map((cell, index) => {
+            const header = headers[index] || `Column ${index + 1}`;
+            return `${header}: ${cell}`;
+          });
+          output.push(parts.join(" | "));
+        });
+        if (dataRows.length === 0) {
+          output.push(headers.join(" | "));
+        }
+        tableRows = [];
+      };
+
+      for (const originalLine of lines) {
+        const trimmed = originalLine.trim();
+
+        if (/^```/.test(trimmed) || /^~~~/.test(trimmed)) {
+          flushTable();
+          inCodeBlock = !inCodeBlock;
+          if (output.length && output[output.length - 1] !== "") output.push("");
+          continue;
+        }
+
+        if (inCodeBlock) {
+          output.push(originalLine.replace(/\t/g, "  "));
+          continue;
+        }
+
+        if (/^\|.*\|$/.test(trimmed)) {
+          const cells = trimmed
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((cell) => cell.trim());
+          const isSeparator = cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+          if (!isSeparator) tableRows.push(cells);
+          continue;
+        }
+        flushTable();
+
+        if (!trimmed || /^([-*_]\s*){3,}$/.test(trimmed)) {
+          output.push("");
+          continue;
+        }
+
+        let line = originalLine;
+        line = line.replace(/^\s{0,3}#{1,6}\s+/, "");
+        line = line.replace(/^\s*>\s?/, "  ");
+        line = line.replace(/^\s*[-+*]\s+/, "- ");
+        line = line.replace(/^\s*(\d+)[.)]\s+/, "$1. ");
+        line = line.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+        line = line.replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)");
+        line = line.replace(/`([^`]+)`/g, "$1");
+        line = line.replace(/\*\*(.*?)\*\*/g, "$1");
+        line = line.replace(/__(.*?)__/g, "$1");
+        line = line.replace(/(?<!\*)\*(?!\s)(.*?)(?<!\s)\*(?!\*)/g, "$1");
+        line = line.replace(/<[^>]+>/g, "");
+        output.push(line);
+      }
+      flushTable();
+
+      return output.join("\n").replace(/\n{3,}/g, "\n\n").trim() || "Not answered";
     };
-  });
 
-  // Overall interview countdown.
-  useEffect(() => {
-    if (
-      !isInterviewStarted ||
-      !timersReady ||
-      !sessionId ||
-      timerFinished ||
-      finishStartedRef.current ||
-      overallRemainingTime <= 0
-    ) {
-      return;
+    const addSectionTable = (heading: string, body: string[][], color: [number, number, number] = [15, 118, 110]) => {
+      autoTable(doc, {
+        startY: getLastTableY() + 7,
+        head: [[heading]],
+        body,
+        theme: "grid",
+        headStyles: { fillColor: color, textColor: [255, 255, 255], fontStyle: "bold" },
+        styles: {
+          font: "helvetica",
+          fontSize: 8.5,
+          cellPadding: 3,
+          overflow: "linebreak",
+          valign: "top",
+          textColor: [45, 55, 65],
+        },
+        margin: { left: margin, right: margin, bottom: 17 },
+        rowPageBreak: "auto",
+      });
+    };
+
+    doc.setFillColor(15, 118, 110);
+    doc.rect(0, 0, pageWidth, 34, "F");
+    doc.setTextColor(255, 255, 255);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(19);
+    doc.text("SmartHire AI", margin, 15);
+    doc.setFontSize(11);
+    doc.setFont("helvetica", "normal");
+    doc.text("Interview Performance Report", margin, 24);
+    doc.setTextColor(40, 50, 65);
+    doc.setFontSize(9);
+    doc.text(`Session ID: ${safeText(sessionId)}`, margin, 42);
+    doc.text(`Generated: ${new Date().toLocaleString()}`, pageWidth - margin, 42, { align: "right" });
+
+    autoTable(doc, {
+      startY: 49,
+      head: [["Interview Summary", "Result"]],
+      body: [
+        ["Difficulty", safeText(currentInterview.difficulty)],
+        ["Question type", safeText(currentInterview.question_type)],
+        ["Total questions", String(totalQuestions)],
+        ["Answered", String(answeredQuestions)],
+        ["Unanswered", String(unansweredQuestions)],
+        ["Completion", `${totalQuestions ? Math.round((answeredQuestions / totalQuestions) * 100) : 0}%`],
+        ["Overall score", evaluation ? `${Math.round(evaluation.overall_score)}/100` : "Pending"],
+        ["Overall rating", evaluation ? safeText(evaluation.rating) : "Pending"],
+      ],
+      theme: "grid",
+      headStyles: { fillColor: [15, 118, 110] },
+      styles: { fontSize: 9, cellPadding: 2.5 },
+      margin: { left: margin, right: margin, bottom: 17 },
+    });
+
+    if (evaluation) {
+      const categories = evaluation.category_scores;
+      autoTable(doc, {
+        startY: getLastTableY() + 7,
+        head: [["Category", "Score"]],
+        body: [
+          ["Communication", `${categories.communication}/100`],
+          ["Technical relevance", `${categories.technical_relevance}/100`],
+          ["Professionalism", `${categories.professionalism}/100`],
+          ["Confidence", categories.confidence == null ? "Not evaluated" : `${categories.confidence}/100`],
+        ],
+        theme: "grid",
+        headStyles: { fillColor: [15, 118, 110] },
+        styles: { fontSize: 9, cellPadding: 2.5 },
+        margin: { left: margin, right: margin, bottom: 17 },
+      });
+
+      // Keep each question, answer and feedback full-width. This is much more
+      // readable than squeezing long Markdown answers into a narrow 4-column table.
+      currentInterview.questions.forEach((question, index) => {
+        const questionNumber = question.question_number ?? index + 1;
+        const savedAnswer = savedSession?.answers?.find(
+          (item) => item.question_number === questionNumber
+        );
+        const answer = answers[index] || savedAnswer?.typed_answer || savedAnswer?.spoken_transcript || savedAnswer?.answer || "Not answered";
+        const questionEval = evaluation.question_evaluations?.find(
+          (item) => item.question_number === questionNumber
+        );
+
+        addSectionTable(`Question ${questionNumber}`, [[markdownToPdfText(question.question)]] , [23, 37, 84]);
+        addSectionTable("Candidate answer", [[markdownToPdfText(answer)]]);
+        addSectionTable(
+          "AI score & feedback",
+          [[questionEval
+            ? `${questionEval.score}/100 (${safeText(questionEval.verdict)})\n\n${markdownToPdfText(questionEval.feedback || "No feedback available.")}`
+            : "Not evaluated"]]
+        );
+      });
+
+      const addListTable = (heading: string, values: string[]) => {
+        if (!values?.length) return;
+        addSectionTable(heading, values.map((value) => [markdownToPdfText(value)]));
+      };
+      addListTable("Overall strengths", evaluation.overall_strengths || []);
+      addListTable("Areas to improve", evaluation.areas_to_improve || []);
+      addListTable("AI recommendations", evaluation.recommendations || []);
     }
 
-    const interval = window.setInterval(() => {
-      const remaining = overallRemainingTimeRef.current;
-
-      if (remaining <= 1) {
-        overallRemainingTimeRef.current = 0;
-
-        setOverallRemainingTime(0);
-        setTimerWarning(true);
-
-        window.clearInterval(interval);
-
-        if (!autoSubmitAttemptedRef.current) {
-          autoSubmitAttemptedRef.current = true;
-          timerFinishRef.current?.();
-        }
-
-        return;
-      }
-
-      const nextTime = remaining - 1;
-
-      overallRemainingTimeRef.current = nextTime;
-
-      setOverallRemainingTime(nextTime);
-
-      if (nextTime <= 10) {
-        setTimerWarning(true);
-      }
-    }, 1000);
-
-    return () => window.clearInterval(interval);
-  }, [
-    isInterviewStarted,
-    timersReady,
-    sessionId,
-    timerFinished,
-    overallRemainingTime <= 0,
-  ]);
-
-  // Current question countdown.
-  // Only the currently visible question loses time.
-  useEffect(() => {
-    if (
-      !isInterviewStarted ||
-      !timersReady ||
-      !sessionId ||
-      timerFinished ||
-      finishStartedRef.current ||
-      isQuestionLocked(currentIndex)
-    ) {
-      return;
+    if (communicationAnalysis) {
+      autoTable(doc, {
+        startY: getLastTableY() + 7,
+        head: [["Spoken communication analysis", "Value"]],
+        body: [
+          ["Communication score", safeText(communicationAnalysis.communication_score)],
+          ["Total words", safeText(communicationAnalysis.total_words)],
+          ["Filler count", safeText(communicationAnalysis.filler_count)],
+          ["Vocabulary variety", safeText(communicationAnalysis.vocabulary_variety)],
+          ["Feedback", safeText(communicationAnalysis.overall_feedback)],
+        ],
+        theme: "grid",
+        headStyles: { fillColor: [15, 118, 110] },
+        styles: { fontSize: 8, cellPadding: 2.5, overflow: "linebreak" },
+        margin: { left: margin, right: margin, bottom: 17 },
+        columnStyles: { 0: { cellWidth: 55 }, 1: { cellWidth: "auto" } },
+      });
     }
 
-    const questionIndex = currentIndex;
+    if (videoAnalysis) {
+      autoTable(doc, {
+        startY: getLastTableY() + 7,
+        head: [["Video analysis", "Value"]],
+        body: [
+          ["Duration (seconds)", safeText(videoAnalysis.duration_seconds)],
+          ["Face visibility", safeText(videoAnalysis.face_visibility_percentage)],
+          ["Face position stability", safeText(videoAnalysis.face_position_stability_score)],
+          ["Detected frames", safeText(videoAnalysis.detected_frames)],
+          ["Sampled frames", safeText(videoAnalysis.sampled_frames)],
+          ["Limitations", (videoAnalysis.limitations || []).join("; ") || "Not specified"],
+        ],
+        theme: "grid",
+        headStyles: { fillColor: [15, 118, 110] },
+        styles: { fontSize: 8, cellPadding: 2.5, overflow: "linebreak" },
+        margin: { left: margin, right: margin, bottom: 17 },
+        columnStyles: { 0: { cellWidth: 55 }, 1: { cellWidth: "auto" } },
+      });
+    }
 
-    const interval = window.setInterval(() => {
-      if (finishStartedRef.current) {
-        window.clearInterval(interval);
-        return;
-      }
+    if (audioAnalysis) {
+      autoTable(doc, {
+        startY: getLastTableY() + 7,
+        head: [["Audio analysis", "Value"]],
+        body: [
+          ["Audio duration", safeText(audioAnalysis.audio_duration_seconds)],
+          ["Speech duration", safeText(audioAnalysis.speech_duration_seconds)],
+          ["Silence percentage", safeText(audioAnalysis.silence_percentage)],
+          ["Internal pauses", safeText(audioAnalysis.total_internal_pauses)],
+          ["Long pauses", safeText(audioAnalysis.long_pause_count)],
+          ["Average pause (seconds)", safeText(audioAnalysis.average_internal_pause_seconds)],
+          ["Speaking rate (WPM)", safeText(audioAnalysis.speaking_rate_wpm)],
+        ],
+        theme: "grid",
+        headStyles: { fillColor: [15, 118, 110] },
+        styles: { fontSize: 8, cellPadding: 2.5, overflow: "linebreak" },
+        margin: { left: margin, right: margin, bottom: 17 },
+        columnStyles: { 0: { cellWidth: 55 }, 1: { cellWidth: "auto" } },
+      });
+    }
 
-      const remaining =
-        questionRemainingTimesRef.current[questionIndex] ?? 0;
+    const pageCount = doc.getNumberOfPages();
+    for (let page = 1; page <= pageCount; page += 1) {
+      doc.setPage(page);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8);
+      doc.setTextColor(120, 130, 140);
+      doc.text(
+        `SmartHire AI | Page ${page} of ${pageCount}`,
+        pageWidth - margin,
+        287,
+        { align: "right" }
+      );
+    }
 
-      if (remaining <= 1) {
-        window.clearInterval(interval);
+    doc.save(`SmartHire_AI_Interview_Report_${sessionId || "result"}.pdf`);
+  };
 
-        const updatedTimes = [...questionRemainingTimesRef.current];
+  /* ==========================================
+     LOADING SCREEN
+  ========================================== */
 
-        updatedTimes[questionIndex] = 0;
-
-        questionRemainingTimesRef.current = updatedTimes;
-
-        setQuestionRemainingTimes(updatedTimes);
-
-        // Permanently lock the expired question.
-        lockedQuestionsRef.current.add(questionIndex);
-
-        setLockedQuestions(Array.from(lockedQuestionsRef.current));
-
-        // Stop speech recognition for the expired question.
-        recognitionShouldRunRef.current = false;
-
-        setInterimTranscript("");
-
-        try {
-          recognitionRef.current?.stop();
-        } catch {
-          // Recognition may already be stopped.
-        }
-
-        // Move to the next available question.
-        autoAdvanceTimeoutRef.current = window.setTimeout(() => {
-          autoAdvanceTimeoutRef.current = null;
-
-          if (finishStartedRef.current) return;
-
-          const nextIndex = findNextAvailableQuestion(questionIndex);
-
-          if (nextIndex !== -1) {
-            setCurrentIndex(nextIndex);
-          } else {
-            timerFinishRef.current?.();
-          }
-        }, 0);
-
-        return;
-      }
-
-      const updatedTimes = [...questionRemainingTimesRef.current];
-
-      updatedTimes[questionIndex] = remaining - 1;
-
-      questionRemainingTimesRef.current = updatedTimes;
-
-      setQuestionRemainingTimes(updatedTimes);
-    }, 1000);
-
-    return () => window.clearInterval(interval);
-  }, [
-    currentIndex,
-    isInterviewStarted,
-    timersReady,
-    sessionId,
-    timerFinished,
-    lockedQuestions,
-  ]);
-
-  // Prevent direct access without generated questions.
-  if (!interview || !questions.length) {
+  if (isLoadingSession) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-8 max-w-md text-center">
-          <BrainCircuit
-            size={45}
-            className="text-[#0F766E] mx-auto mb-4"
+      <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC]">
+        <div className="text-center">
+          <Loader2
+            size={35}
+            className="animate-spin text-[#0F766E] mx-auto mb-3"
           />
 
-          <h2 className="text-xl font-bold text-[#172554] mb-2">
-            No Active Interview
-          </h2>
+          <p className="text-slate-600 font-medium">
+            Loading your interview result...
+          </p>
+        </div>
+      </div>
+    );
+  }
 
-          <p className="text-slate-500 text-sm mb-6">
-            Please generate your interview questions before entering the
-            interview room.
+  /* ==========================================
+     NO RESULT SCREEN
+  ========================================== */
+
+  if (!interview?.questions?.length) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-8 max-w-md w-full text-center">
+          <ClipboardCheck className="w-14 h-14 text-teal-600 mx-auto mb-4" />
+
+          <h1 className="text-2xl font-bold text-slate-800 mb-2">
+            No Interview Result Found
+          </h1>
+
+          <p className="text-slate-500 mb-6">
+            Please start an interview first to view your result.
           </p>
 
           <button
             onClick={() => navigate("/candidate/interview")}
-            className="bg-[#172554] text-white px-6 py-3 rounded-xl font-semibold"
+            className="bg-teal-700 hover:bg-teal-800 text-white px-6 py-3 rounded-xl font-semibold"
           >
-            Go to Interview Setup
+            Start Interview
           </button>
         </div>
       </div>
     );
   }
 
-  const currentQuestion = questions[currentIndex];
+  const currentInterview = interview;
 
-  const currentQuestionTime =
-    questionRemainingTimes[currentIndex] ?? 0;
-
-  const currentQuestionLocked = isQuestionLocked(currentIndex);
-
-  const progress = ((currentIndex + 1) / totalQuestions) * 100;
-
-  const answeredCount = questions.filter((_, index) => {
-    const typedAnswer = answers[index] || "";
-    const spokenAnswer = spokenTranscripts[index] || "";
-
-    return (
-      typedAnswer.trim().length > 0 ||
-      spokenAnswer.trim().length > 0
-    );
-  }).length;
-
-  const availableQuestionCount =
-    totalQuestions - lockedQuestions.length;
-
-  // Keep captions compact inside the camera preview.
-  // The full transcript remains saved separately.
-  const currentCaptionText = [
-    spokenTranscripts[currentIndex] || "",
-    interimTranscript,
-  ]
-    .filter(Boolean)
-    .join(" ")
-    .trim();
-
-  const visibleCaptionText =
-    currentCaptionText.length > 220
-      ? `...${currentCaptionText.slice(-220)}`
-      : currentCaptionText;
+  /* ==========================================
+     MAIN UI
+  ========================================== */
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC]">
-      {/* Header */}
+    <div className="min-h-screen bg-slate-50">
+      {/* HEADER */}
+
       <header className="bg-white border-b border-slate-200">
-        <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between">
+        <div className="max-w-6xl mx-auto px-6 py-5 flex items-center justify-between">
           <Link
-            to="/candidate/dashboard"
-            className="flex items-center gap-2 text-slate-500 hover:text-[#172554]"
+            to={
+              fromHistory
+                ? "/candidate/interview/history"
+                : "/candidate/dashboard"
+            }
+            className="flex items-center gap-2 text-slate-600 hover:text-teal-700"
           >
-            <ArrowLeft size={19} />
-            <span className="text-sm font-medium">Exit Interview</span>
+            <ArrowLeft size={18} />
+
+            <span className="font-medium">
+              {fromHistory ? "Interview History" : "Dashboard"}
+            </span>
           </Link>
 
           <div className="flex items-center gap-2">
-            <div className="bg-[#172554] p-2 rounded-lg">
-              <BrainCircuit size={21} className="text-white" />
-            </div>
+            <BrainCircuit className="text-teal-700" size={25} />
 
-            <span className="font-bold text-[#172554] text-lg">
-              SmartHire <span className="text-[#0F766E]">AI</span>
+            <span className="text-xl font-bold text-[#172554]">
+              SmartHire AI
             </span>
-          </div>
-
-          <div className="flex items-center gap-2 text-xs sm:text-sm text-[#0F766E] font-semibold">
-            <ShieldCheck size={17} />
-            Interview in Progress
           </div>
         </div>
       </header>
 
-      {sessionError && (
-        <p className="text-red-500 text-sm text-center mt-3 px-4">
-          {sessionError}
-        </p>
-      )}
+      <main className="max-w-5xl mx-auto px-6 py-10">
+        {/* PAGE HEADING */}
 
-      <main className="max-w-5xl mx-auto px-5 py-8">
-        {/* Interview Info */}
-        <div className="flex flex-wrap justify-between items-center gap-4 mb-7">
-          <div>
-            <h1 className="text-2xl font-bold text-[#172554]">
-              Mock Interview
-            </h1>
-
-            <p className="text-sm text-slate-500 mt-1">
-              Answer each question carefully and honestly.
-            </p>
+        <div className="text-center mb-10">
+          <div className="w-20 h-20 bg-teal-100 rounded-full flex items-center justify-center mx-auto mb-5">
+            <CheckCircle2 className="w-11 h-11 text-teal-700" />
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="bg-blue-50 text-[#172554] px-3 py-2 rounded-lg text-sm font-semibold capitalize">
-              {interview.difficulty} Level
-            </span>
+          <p className="text-sm font-semibold text-teal-700 uppercase tracking-wider mb-2">
+            Interview Completed
+          </p>
 
-            <span className="bg-teal-50 text-[#0F766E] px-3 py-2 rounded-lg text-sm font-semibold capitalize">
-              {interview.question_type}
-            </span>
-          </div>
+          <h1 className="text-3xl md:text-4xl font-bold text-[#172554] mb-3">
+            Great Job!
+          </h1>
+
+          <p className="text-slate-500 max-w-xl mx-auto">
+            Your AI mock interview has been completed. Review your answers
+            and AI-powered performance evaluation below.
+          </p>
+
+          <button
+            type="button"
+            onClick={handleDownloadReport}
+            className="inline-flex items-center justify-center gap-2 mt-5 bg-teal-700 hover:bg-teal-800 text-white px-5 py-3 rounded-xl font-semibold shadow-sm transition-colors"
+          >
+            <Download size={18} />
+            Download Report (PDF)
+          </button>
         </div>
 
-        {/* Dynamic Timers */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-            <div className="flex justify-between items-center mb-2">
-              <span className="text-sm font-semibold text-[#172554]">
-                Overall Interview Time
-              </span>
+        {/* INTERVIEW STATISTICS */}
 
-              <Clock size={19} className="text-[#0F766E]" />
-            </div>
-
-            <p
-              className={`text-3xl font-bold font-mono ${
-                overallRemainingTime <= 60
-                  ? "text-red-600"
-                  : "text-[#0F766E]"
-              }`}
-            >
-              {formatTime(overallRemainingTime)}
-            </p>
-
-            <p className="text-xs text-slate-500 mt-2">
-              Total allocated time: {formatTime(totalInterviewSeconds)}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-5 mb-8">
+          <div className="bg-white border border-slate-200 rounded-2xl p-6">
+            <p className="text-sm text-slate-500 mb-2">Total Questions</p>
+            <p className="text-3xl font-bold text-[#172554]">
+              {totalQuestions}
             </p>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-            <div className="flex justify-between items-center mb-2">
-              <span className="text-sm font-semibold text-[#172554]">
-                Current Question Time
-              </span>
-
-              <Clock size={19} className="text-[#0F766E]" />
-            </div>
-
-            <p
-              className={`text-3xl font-bold font-mono ${
-                currentQuestionTime <= 10
-                  ? "text-red-600"
-                  : "text-[#0F766E]"
-              }`}
-            >
-              {formatTime(currentQuestionTime)}
+          <div className="bg-white border border-slate-200 rounded-2xl p-6">
+            <p className="text-sm text-slate-500 mb-2">Answered</p>
+            <p className="text-3xl font-bold text-teal-700">
+              {answeredQuestions}
             </p>
+          </div>
 
-            <p className="text-xs text-slate-500 mt-2">
-              Time limit:{" "}
-              {formatTime(questionTimeLimits[currentIndex] ?? 0)}
+          <div className="bg-white border border-slate-200 rounded-2xl p-6">
+            <p className="text-sm text-slate-500 mb-2">Unanswered</p>
+            <p className="text-3xl font-bold text-orange-600">
+              {unansweredQuestions}
             </p>
           </div>
         </div>
 
-        {timerWarning && (
-          <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl p-3 mb-5 text-sm font-semibold text-center">
-            Only 10 seconds left in your overall interview!
+        {/* INTERVIEW SUMMARY */}
+
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 mb-8">
+          <h2 className="text-lg font-bold text-[#172554] mb-5">
+            Interview Summary
+          </h2>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
+            <div>
+              <p className="text-sm text-slate-500 mb-1">Difficulty</p>
+              <p className="font-semibold text-slate-800 capitalize">
+                {currentInterview.difficulty}
+              </p>
+            </div>
+
+            <div>
+              <p className="text-sm text-slate-500 mb-1">Question Type</p>
+              <p className="font-semibold text-slate-800 capitalize">
+                {currentInterview.question_type}
+              </p>
+            </div>
+
+            <div>
+              <p className="text-sm text-slate-500 mb-1">Completion</p>
+              <p className="font-semibold text-slate-800">
+                {totalQuestions > 0
+                  ? Math.round(
+                    (answeredQuestions / totalQuestions) * 100
+                  )
+                  : 0}
+                %
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5">
+            <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-teal-600 rounded-full"
+                style={{
+                  width: `${totalQuestions > 0
+                      ? (answeredQuestions / totalQuestions) * 100
+                      : 0
+                    }%`,
+                }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* EVALUATION LOADING */}
+
+        {isEvaluating && (
+          <div className="bg-white border border-teal-200 rounded-2xl p-8 mb-8 text-center">
+            <Loader2 className="w-10 h-10 text-teal-700 animate-spin mx-auto mb-4" />
+
+            <h2 className="text-xl font-bold text-[#172554] mb-2">
+              AI is Evaluating Your Answers
+            </h2>
+
+            <p className="text-sm text-slate-500">
+              Please wait while SmartHire AI analyzes your responses.
+            </p>
           </div>
         )}
 
-        {/* Webcam and Microphone Panel */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 mb-6">
-          <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
-            <div>
-              <h2 className="text-lg font-bold text-[#172554] flex items-center gap-2">
-                <Video size={20} className="text-[#0F766E]" />
-                Camera & Microphone
-              </h2>
+        {/* EVALUATION ERROR */}
 
-              <p className="text-xs text-slate-500 mt-1">
-                Your camera and microphone are connected for this interview.
-              </p>
+        {evaluationError && !isEvaluating && (
+          <div className="bg-red-50 border border-red-200 rounded-2xl p-6 mb-8">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="text-red-600 shrink-0 mt-1" />
+
+              <div className="flex-1">
+                <h2 className="font-bold text-red-800 mb-1">
+                  Evaluation Failed
+                </h2>
+
+                <p className="text-sm text-red-700 mb-4">
+                  {evaluationError}
+                </p>
+
+                <button
+                  onClick={() => {
+                    hasStartedEvaluation.current = false;
+                    runEvaluation();
+                  }}
+                  disabled={isEvaluating}
+                  className="flex items-center gap-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white px-5 py-2.5 rounded-lg font-semibold text-sm"
+                >
+                  <RotateCcw size={16} />
+                  Retry Evaluation
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==========================================
+            AI PERFORMANCE EVALUATION
+        ========================================== */}
+
+        {evaluation && (
+          <div className="space-y-8 mb-10">
+            {/* OVERALL SCORE */}
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-7">
+              <div className="flex items-center gap-2 mb-6">
+                <Sparkles className="text-teal-700" size={23} />
+
+                <h2 className="text-xl font-bold text-[#172554]">
+                  AI Performance Evaluation
+                </h2>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-center gap-8">
+                <div className="w-36 h-36 rounded-full border-8 border-teal-100 flex flex-col items-center justify-center shrink-0">
+                  <span className="text-4xl font-bold text-teal-700">
+                    {Math.round(evaluation.overall_score)}
+                  </span>
+
+                  <span className="text-xs text-slate-500">
+                    out of 100
+                  </span>
+                </div>
+
+                <div className="flex-1 text-center sm:text-left">
+                  <p className="text-sm text-slate-500 mb-2">
+                    Overall Performance Rating
+                  </p>
+
+                  <h3 className="text-2xl font-bold text-[#172554] mb-3">
+                    {evaluation.rating}
+                  </h3>
+
+                  <p className="text-sm text-slate-600">
+                    Your answers have been evaluated based on technical
+                    relevance, communication and professionalism.
+                  </p>
+                </div>
+              </div>
             </div>
 
-            {mediaStream && (
-              <span className="bg-green-50 text-green-700 px-3 py-1.5 rounded-lg text-xs font-semibold">
-                Devices Connected
-              </span>
-            )}
+            {/* CATEGORY SCORES */}
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-6">
+              <h2 className="text-lg font-bold text-[#172554] mb-6">
+                Category-wise Performance
+              </h2>
+
+              <div className="space-y-6">
+                {[
+                  {
+                    label: "Communication",
+                    score: evaluation.category_scores.communication,
+                  },
+                  {
+                    label: "Technical Relevance",
+                    score: evaluation.category_scores.technical_relevance,
+                  },
+                  {
+                    label: "Professionalism",
+                    score: evaluation.category_scores.professionalism,
+                  },
+                ].map((item) => (
+                  <div key={item.label}>
+                    <div className="flex justify-between items-center mb-2">
+                      <span className="font-medium text-slate-700">
+                        {item.label}
+                      </span>
+
+                      <span className={`font-bold ${getScoreColor(item.score)}`}>
+                        {item.score}/100
+                      </span>
+                    </div>
+
+                    {renderScoreBar(item.score)}
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-6 bg-slate-50 rounded-xl p-4">
+                <p className="text-sm text-slate-600">
+                  <strong>Confidence:</strong>{" "}
+                  {evaluation.category_scores.confidence === null
+                    ? "Not evaluated"
+                    : `${evaluation.category_scores.confidence}/100`}
+                </p>
+              </div>
+            </div>
+
+            {/* SKILL ASSESSMENT */}
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-6">
+              <div className="flex items-center gap-2 mb-2">
+                <BrainCircuit className="text-teal-700" size={22} />
+
+                <h2 className="text-lg font-bold text-[#172554]">
+                  Skill Assessment
+                </h2>
+              </div>
+
+              <p className="text-sm text-slate-500 mb-6">
+                Your performance across individual skills evaluated during
+                this interview.
+              </p>
+
+              {evaluation.skill_wise_scores &&
+                Object.keys(evaluation.skill_wise_scores).length > 0 ? (
+                <div className="space-y-6">
+                  {Object.entries(evaluation.skill_wise_scores).map(
+                    ([skill, details]) => (
+                      <div
+                        key={skill}
+                        className="border border-slate-100 rounded-xl p-5"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+                          <div>
+                            <h3 className="font-bold text-slate-800">
+                              {skill}
+                            </h3>
+
+                            <p className="text-xs text-slate-500 mt-1">
+                              {details.total_questions} question(s) evaluated
+                            </p>
+                          </div>
+
+                          <div className="text-left sm:text-right">
+                            <p className={`text-2xl font-bold ${getScoreColor(details.score)}`}>
+                              {details.score}/100
+                            </p>
+
+                            <span className={`text-xs font-semibold ${getScoreColor(details.score)}`}>
+                              {details.rating}
+                            </span>
+                          </div>
+                        </div>
+
+                        {renderScoreBar(details.score)}
+                      </div>
+                    )
+                  )}
+                </div>
+              ) : (
+                <div className="bg-slate-50 rounded-xl p-5 text-center">
+                  <p className="text-sm text-slate-600">
+                    Skill-wise assessment is not available for this interview.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* OVERALL STRENGTHS */}
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-6">
+              <div className="flex items-center gap-2 mb-4">
+                <CheckCircle2 className="text-teal-700" size={21} />
+
+                <h2 className="text-lg font-bold text-[#172554]">
+                  Overall Strengths
+                </h2>
+              </div>
+
+              <ul className="space-y-3">
+                {evaluation.overall_strengths.map((item, index) => (
+                  <li
+                    key={index}
+                    className="flex gap-3 text-sm text-slate-700"
+                  >
+                    <CheckCircle2
+                      size={17}
+                      className="text-teal-600 shrink-0 mt-0.5"
+                    />
+                    {item}
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            {/* AREAS TO IMPROVE */}
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-6">
+              <div className="flex items-center gap-2 mb-4">
+                <TrendingUp className="text-orange-600" size={21} />
+
+                <h2 className="text-lg font-bold text-[#172554]">
+                  Areas to Improve
+                </h2>
+              </div>
+
+              <ul className="space-y-3">
+                {evaluation.areas_to_improve.map((item, index) => (
+                  <li
+                    key={index}
+                    className="flex gap-3 text-sm text-slate-700"
+                  >
+                    <Circle
+                      size={16}
+                      className="text-orange-500 shrink-0 mt-0.5"
+                    />
+                    {item}
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            {/* RECOMMENDATIONS */}
+
+            <div className="bg-teal-50 border border-teal-100 rounded-2xl p-6">
+              <div className="flex items-center gap-2 mb-4">
+                <Lightbulb className="text-teal-700" size={22} />
+
+                <h2 className="text-lg font-bold text-[#172554]">
+                  AI Recommendations
+                </h2>
+              </div>
+
+              <ul className="space-y-3">
+                {evaluation.recommendations.map((item, index) => (
+                  <li
+                    key={index}
+                    className="flex gap-3 text-sm text-slate-700"
+                  >
+                    <span className="font-bold text-teal-700">
+                      {index + 1}.
+                    </span>
+                    {item}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        {/* ==========================================
+            SPOKEN COMMUNICATION ANALYSIS
+        ========================================== */}
+
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 mb-8">
+          <div className="flex items-center gap-2 mb-2">
+            <Sparkles className="text-teal-700" size={23} />
+
+            <h2 className="text-xl font-bold text-[#172554]">
+              Spoken Communication Analysis
+            </h2>
           </div>
 
-          {/* Live Video Preview */}
-          <div className="relative w-full max-w-xl mx-auto aspect-video bg-slate-900 rounded-xl overflow-hidden flex items-center justify-center">
-            {mediaStream ? (
-              <>
-                <video
-                  ref={videoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className={`w-full h-full object-cover ${
-                    cameraEnabled ? "" : "invisible"
-                  }`}
+          <p className="text-sm text-slate-500 mb-6">
+            Analysis of recorded spoken responses, including filler words,
+            vocabulary usage, grammar and clarity.
+          </p>
+
+          {isAnalyzingCommunication && (
+            <div className="py-10 text-center">
+              <Loader2 className="w-9 h-9 text-teal-700 animate-spin mx-auto mb-3" />
+
+              <p className="font-semibold text-slate-700">
+                Analyzing your spoken responses...
+              </p>
+            </div>
+          )}
+
+          {!isAnalyzingCommunication && communicationError && (
+            <div className="bg-orange-50 border border-orange-200 rounded-xl p-4">
+              <p className="font-semibold text-orange-800">
+                Communication analysis unavailable
+              </p>
+
+              <p className="text-sm text-orange-700 mt-1">
+                {communicationError}
+              </p>
+
+              <button
+                onClick={() => {
+                  hasStartedCommunicationAnalysis.current = false;
+                  runCommunicationAnalysis();
+                }}
+                className="mt-3 text-sm font-semibold text-orange-800 underline"
+              >
+                Retry Analysis
+              </button>
+            </div>
+          )}
+
+          {!isAnalyzingCommunication &&
+            !communicationAnalysis &&
+            !communicationError && (
+              <div className="bg-slate-50 rounded-xl p-5 text-center">
+                <p className="text-sm text-slate-600">
+                  No spoken response is available for this interview.
+                  Communication analysis requires recorded speech transcripts.
+                </p>
+              </div>
+            )}
+
+          {communicationAnalysis && (
+            <div className="space-y-6">
+              {/* COMMUNICATION STATISTICS */}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-teal-50 rounded-xl p-5">
+                  <p className="text-sm text-teal-800 mb-2">
+                    Preliminary Communication Score
+                  </p>
+
+                  <p className="text-3xl font-bold text-teal-700">
+                    {Math.round(communicationAnalysis.communication_score ?? 0)}/100
+                  </p>
+                </div>
+
+                <div className="bg-slate-50 rounded-xl p-5">
+                  <p className="text-sm text-slate-500 mb-2">Total Words</p>
+
+                  <p className="text-3xl font-bold text-[#172554]">
+                    {communicationAnalysis.total_words}
+                  </p>
+                </div>
+
+                <div className="bg-slate-50 rounded-xl p-5">
+                  <p className="text-sm text-slate-500 mb-2">Filler Words</p>
+
+                  <p className="text-3xl font-bold text-orange-600">
+                    {communicationAnalysis.filler_count}
+                  </p>
+                </div>
+
+                <div className="bg-slate-50 rounded-xl p-5">
+                  <p className="text-sm text-slate-500 mb-2">
+                    Vocabulary Variety
+                  </p>
+
+                  <p className="text-3xl font-bold text-[#172554]">
+                    {Math.round(communicationAnalysis.vocabulary_variety)}%
+                  </p>
+                </div>
+              </div>
+
+              {/* FILLER WORD ANALYSIS */}
+
+              <div className="border border-slate-100 rounded-xl p-5">
+                <h3 className="font-bold text-[#172554] mb-3">
+                  Filler Word Analysis
+                </h3>
+
+                <div className="flex justify-between text-sm mb-2">
+                  <span className="text-slate-600">
+                    Filler word percentage
+                  </span>
+
+                  <span className="font-bold text-orange-600">
+                    {Number(
+                      communicationAnalysis.filler_percentage ?? 0
+                    ).toFixed(2)}%
+                  </span>
+                </div>
+
+                <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-orange-500 rounded-full"
+                    style={{
+                      width: `${Math.min(
+                        Math.max(
+                          Number(
+                            communicationAnalysis.filler_percentage ?? 0
+                          ),
+                          0
+                        ),
+                        100
+                      )}%`,
+                    }}
+                  />
+                </div>
+
+                {Object.entries(
+                  communicationAnalysis.filler_words ?? {}
+                ).length > 0 ? (
+                  <div className="flex flex-wrap gap-2 mt-4">
+                    {Object.entries(
+                      communicationAnalysis.filler_words ?? {}
+                    ).map(([word, count]) => (
+                      <span
+                        key={word}
+                        className="bg-orange-50 text-orange-700 px-3 py-2 rounded-lg text-sm font-medium"
+                      >
+                        {word}: {count}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-sm text-slate-500 mt-3">
+                    No filler words detected.
+                  </p>
+                )}
+              </div>
+
+              {/* COMMUNICATION STRENGTHS */}
+
+              <div>
+                <h3 className="font-bold text-teal-700 mb-3">
+                  Communication Strengths
+                </h3>
+
+                <ul className="space-y-2">
+                  {(communicationAnalysis.strengths ?? []).length > 0 ? (
+                    communicationAnalysis.strengths.map((item, index) => (
+                      <li
+                        key={index}
+                        className="flex gap-2 text-sm text-slate-700"
+                      >
+                        <CheckCircle2
+                          size={17}
+                          className="text-teal-600 shrink-0 mt-0.5"
+                        />
+                        {item}
+                      </li>
+                    ))
+                  ) : (
+                    <li className="text-sm text-slate-500">
+                      No communication strengths available.
+                    </li>
+                  )}
+                </ul>
+              </div>
+
+              {/* SUGGESTIONS */}
+
+              <div>
+                <h3 className="font-bold text-orange-600 mb-3">
+                  Suggestions for Improvement
+                </h3>
+
+                <ul className="space-y-2">
+                  {(communicationAnalysis.suggestions ?? []).map(
+                    (item, index) => (
+                      <li
+                        key={index}
+                        className="flex gap-2 text-sm text-slate-700"
+                      >
+                        <Lightbulb
+                          size={17}
+                          className="text-orange-500 shrink-0 mt-0.5"
+                        />
+                        {item}
+                      </li>
+                    )
+                  )}
+                </ul>
+              </div>
+
+              {/* GRAMMAR FEEDBACK */}
+
+              <div className="bg-blue-50 rounded-xl p-5">
+                <h3 className="font-bold text-blue-900 mb-2">
+                  Grammar Feedback
+                </h3>
+
+                <p className="text-sm text-blue-800">
+                  {communicationAnalysis.grammar_feedback}
+                </p>
+              </div>
+
+              {/* CLARITY FEEDBACK */}
+
+              <div className="bg-slate-50 rounded-xl p-5">
+                <h3 className="font-bold text-[#172554] mb-2">
+                  Clarity Feedback
+                </h3>
+
+                <p className="text-sm text-slate-700">
+                  {communicationAnalysis.clarity_feedback}
+                </p>
+              </div>
+
+              {/* IMPROVED EXPRESSIONS */}
+
+              {communicationAnalysis.improved_expressions?.length > 0 && (
+                <div className="border border-teal-100 rounded-xl p-5">
+                  <h3 className="font-bold text-teal-800 mb-3">
+                    Suggested Better Expressions
+                  </h3>
+
+                  <ul className="space-y-3">
+                    {communicationAnalysis.improved_expressions.map(
+                      (item, index) => (
+                        <li key={index} className="text-sm text-slate-700">
+                          <span className="font-semibold text-teal-700">
+                            {index + 1}.
+                          </span>{" "}
+                          {item}
+                        </li>
+                      )
+                    )}
+                  </ul>
+                </div>
+              )}
+
+              {/* OVERALL FEEDBACK */}
+
+              <div className="bg-teal-50 border border-teal-100 rounded-xl p-5">
+                <h3 className="font-bold text-teal-900 mb-2">
+                  Overall Communication Feedback
+                </h3>
+
+                <p className="text-sm text-teal-900">
+                  {communicationAnalysis.overall_feedback}
+                </p>
+              </div>
+
+              {communicationAnalysis.note && (
+                <p className="text-xs text-slate-500 bg-slate-50 p-3 rounded-lg">
+                  Note: {communicationAnalysis.note}
+                </p>
+              )}
+
+              <p className="text-xs text-slate-400">
+                This is a preliminary transcript-based analysis. Speech
+                recognition errors may affect the results. It does not
+                independently measure pronunciation, eye contact, emotions
+                or psychological confidence.
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* ==========================================
+            VIDEO ANALYSIS
+        ========================================== */}
+
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 mb-8">
+          <div className="flex items-center gap-2 mb-2">
+            <BrainCircuit className="text-teal-700" size={23} />
+
+            <h2 className="text-xl font-bold text-[#172554]">
+              Interview Video Analysis
+            </h2>
+          </div>
+
+          <p className="text-sm text-slate-500 mb-6">
+            Analysis of face visibility, approximate head-position movement
+            and visual indicators from your recorded interview.
+          </p>
+
+          {isAnalyzingVideo && (
+            <div className="py-10 text-center">
+              <Loader2 className="w-9 h-9 text-teal-700 animate-spin mx-auto mb-3" />
+
+              <p className="font-semibold text-slate-700">
+                Analyzing your interview video and audio...
+              </p>
+
+              <p className="text-sm text-slate-500 mt-1">
+                Please wait while the system processes the recording.
+              </p>
+            </div>
+          )}
+
+          {!isAnalyzingVideo && videoAnalysisError && (
+            <div className="bg-orange-50 border border-orange-200 rounded-xl p-4">
+              <div className="flex items-start gap-2">
+                <AlertCircle
+                  className="text-orange-600 shrink-0 mt-0.5"
+                  size={18}
                 />
 
-                {!cameraEnabled && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center text-white">
-                    <CameraOff size={42} className="mb-3 text-slate-400" />
+                <div>
+                  <p className="font-semibold text-orange-800">
+                    Video analysis unavailable
+                  </p>
 
-                    <p className="text-sm font-medium">
-                      Camera is turned off
+                  <p className="text-sm text-orange-700 mt-1">
+                    {videoAnalysisError}
+                  </p>
+
+                  <button
+                    onClick={() => {
+                      hasStartedVideoAnalysis.current = false;
+                      runVideoAnalysis();
+                    }}
+                    className="mt-3 text-sm font-semibold text-orange-800 underline"
+                  >
+                    Retry Video Analysis
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!isAnalyzingVideo &&
+            !videoAnalysis &&
+            !videoAnalysisError && (
+              <div className="bg-slate-50 rounded-xl p-5 text-center">
+                <p className="text-sm text-slate-600">
+                  Video analysis is not available for this interview.
+                  A recorded interview video is required.
+                </p>
+              </div>
+            )}
+
+          {videoAnalysis && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {/* FACE VISIBILITY */}
+
+                <div className="bg-teal-50 rounded-xl p-5">
+                  <p className="text-sm text-teal-800 mb-2">
+                    Face Visibility
+                  </p>
+
+                  <p className="text-3xl font-bold text-teal-700">
+                    {Number(
+                      videoAnalysis.face_visibility_percentage
+                    ).toFixed(2)}%
+                  </p>
+
+                  <p className="text-xs text-teal-800 mt-2">
+                    Face detected in{" "}
+                    {videoAnalysis.detected_frames ??
+                      (videoAnalysis as any).face_detected_frames ??
+                      0}{" "}
+                    of {videoAnalysis.sampled_frames} sampled frames.
+                  </p>
+                </div>
+
+                {/* FACE POSITION STABILITY */}
+
+                <div className="bg-blue-50 rounded-xl p-5">
+                  <p className="text-sm text-blue-800 mb-2">
+                    Face Position Stability
+                  </p>
+
+                  <p className="text-3xl font-bold text-blue-700">
+                    {Number(
+                      videoAnalysis.face_position_stability_score
+                    ).toFixed(2)}%
+                  </p>
+
+                  <p className="text-xs text-blue-800 mt-2">
+                    Approximate consistency of face position across sampled
+                    frames.
+                  </p>
+                </div>
+
+                {/* VIDEO DURATION */}
+
+                <div className="bg-slate-50 rounded-xl p-5">
+                  <p className="text-sm text-slate-500 mb-2">
+                    Video Duration
+                  </p>
+
+                  <p className="text-2xl font-bold text-[#172554]">
+                    {Math.floor(videoAnalysis.duration_seconds / 60)} min{" "}
+                    {Math.round(videoAnalysis.duration_seconds % 60)} sec
+                  </p>
+                </div>
+
+                {/* FRAMES ANALYZED */}
+
+                <div className="bg-slate-50 rounded-xl p-5">
+                  <p className="text-sm text-slate-500 mb-2">
+                    Frames Analyzed
+                  </p>
+
+                  <p className="text-2xl font-bold text-[#172554]">
+                    {videoAnalysis.sampled_frames}
+                  </p>
+
+                  <p className="text-xs text-slate-500 mt-2">
+                    Total decoded frames:{" "}
+                    {videoAnalysis.total_decoded_frames}
+                  </p>
+                </div>
+              </div>
+
+              {/* FACE DETECTION COVERAGE */}
+
+              <div className="border border-slate-100 rounded-xl p-5">
+                <div className="flex justify-between items-center mb-2">
+                  <h3 className="font-bold text-[#172554]">
+                    Face Detection Coverage
+                  </h3>
+
+                  <span className="font-bold text-teal-700">
+                    {Number(
+                      videoAnalysis.face_visibility_percentage
+                    ).toFixed(2)}%
+                  </span>
+                </div>
+
+                <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-teal-600 rounded-full"
+                    style={{
+                      width: `${Math.min(
+                        Math.max(
+                          Number(
+                            videoAnalysis.face_visibility_percentage
+                          ),
+                          0
+                        ),
+                        100
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* VISUAL INDICATORS */}
+
+              {videoAnalysis.visual_indicators && (
+                <div className="border border-slate-100 rounded-xl p-5">
+                  <h3 className="font-bold text-[#172554] mb-3">
+                    Additional Visual Indicators
+                  </h3>
+
+                  <p className="text-sm text-slate-600 mb-3">
+                    Facial landmark and blendshape measurements from sampled
+                    frames, where available.
+                  </p>
+
+                  <p className="text-sm text-slate-700">
+                    Facial samples analyzed:{" "}
+                    <strong>
+                      {videoAnalysis.visual_indicators
+                        .facial_samples_analyzed ?? "—"}
+                    </strong>
+                  </p>
+                </div>
+              )}
+
+              {/* LIMITATIONS */}
+
+              <div className="bg-amber-50 border border-amber-100 rounded-xl p-5">
+                <h3 className="font-bold text-amber-900 mb-3">
+                  Analysis Notes & Limitations
+                </h3>
+
+                <ul className="space-y-2">
+                  {(videoAnalysis.limitations ?? []).map((item, index) => (
+                    <li
+                      key={index}
+                      className="flex gap-2 text-sm text-amber-900"
+                    >
+                      <AlertCircle size={16} className="shrink-0 mt-0.5" />
+                      {item}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <p className="text-xs text-slate-400">
+                This analysis uses sampled video frames to estimate face
+                visibility and face-position stability. Visual indicators do
+                not establish attention, emotions or psychological confidence.
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* ==========================================
+            AUDIO ANALYSIS
+        ========================================== */}
+
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 mb-8">
+          <div className="flex items-center gap-2 mb-2">
+            <Sparkles className="text-teal-700" size={23} />
+
+            <h2 className="text-xl font-bold text-[#172554]">
+              Interview Audio Analysis
+            </h2>
+          </div>
+
+          <p className="text-sm text-slate-500 mb-6">
+            Analysis of audio duration, estimated speech activity, detected
+            silence and pauses in your recorded interview.
+          </p>
+
+          {/* AUDIO NOT AVAILABLE */}
+
+          {!audioAnalysis && !isAnalyzingVideo && (
+            <div className="bg-slate-50 rounded-xl p-5 text-center">
+              <p className="text-sm text-slate-600">
+                Audio analysis is not available yet. Run interview video
+                analysis to process the recording's audio.
+              </p>
+            </div>
+          )}
+
+          {/* AUDIO ERROR */}
+
+          {audioAnalysis && audioAnalysis.status !== "success" && (
+            <div className="bg-orange-50 border border-orange-200 rounded-xl p-4">
+              <div className="flex items-start gap-2">
+                <AlertCircle
+                  className="text-orange-600 shrink-0"
+                  size={18}
+                />
+
+                <div>
+                  <p className="font-semibold text-orange-800">
+                    Audio analysis unavailable
+                  </p>
+
+                  <p className="text-sm text-orange-700 mt-1">
+                    {audioAnalysis.message ||
+                      "Audio could not be analyzed for this interview."}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* AUDIO SUCCESS */}
+
+          {audioAnalysis?.status === "success" && (
+            <div className="space-y-6">
+              {/* AUDIO METRICS */}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div className="bg-teal-50 rounded-xl p-5">
+                  <p className="text-sm text-teal-800 mb-2">
+                    Audio Duration
+                  </p>
+
+                  <p className="text-3xl font-bold text-teal-700">
+                    {audioAnalysis.audio_duration_seconds?.toFixed(2) ?? "—"}s
+                  </p>
+                </div>
+
+                <div className="bg-blue-50 rounded-xl p-5">
+                  <p className="text-sm text-blue-800 mb-2">
+                    Estimated Speech Duration
+                  </p>
+
+                  <p className="text-3xl font-bold text-blue-700">
+                    {audioAnalysis.speech_duration_seconds?.toFixed(2) ?? "—"}s
+                  </p>
+                </div>
+
+                <div className="bg-orange-50 rounded-xl p-5">
+                  <p className="text-sm text-orange-800 mb-2">
+                    Detected Silence
+                  </p>
+
+                  <p className="text-3xl font-bold text-orange-700">
+                    {audioAnalysis.silence_percentage?.toFixed(2) ?? "—"}%
+                  </p>
+                </div>
+
+                <div className="bg-slate-50 rounded-xl p-5">
+                  <p className="text-sm text-slate-500 mb-2">
+                    Total Internal Pauses
+                  </p>
+
+                  <p className="text-3xl font-bold text-[#172554]">
+                    {audioAnalysis.total_internal_pauses ?? "—"}
+                  </p>
+                </div>
+
+                <div className="bg-slate-50 rounded-xl p-5">
+                  <p className="text-sm text-slate-500 mb-2">
+                    Long Pauses Detected
+                  </p>
+
+                  <p className="text-3xl font-bold text-[#172554]">
+                    {audioAnalysis.long_pause_count ?? "—"}
+                  </p>
+                </div>
+
+                <div className="bg-slate-50 rounded-xl p-5">
+                  <p className="text-sm text-slate-500 mb-2">
+                    Average Internal Pause
+                  </p>
+
+                  <p className="text-3xl font-bold text-[#172554]">
+                    {audioAnalysis.average_internal_pause_seconds?.toFixed(2) ?? "—"}s
+                  </p>
+                </div>
+              </div>
+
+              {/* SPEECH AND SILENCE DISTRIBUTION */}
+
+              <div className="border border-slate-100 rounded-xl p-5">
+                <h3 className="font-bold text-[#172554] mb-4">
+                  Speech and Silence Distribution
+                </h3>
+
+                <div className="flex justify-between text-sm mb-2">
+                  <span className="text-teal-700 font-medium">
+                    Estimated Speech
+                  </span>
+
+                  <span className="font-bold text-teal-700">
+                    {(
+                      100 - (audioAnalysis.silence_percentage ?? 0)
+                    ).toFixed(2)}%
+                  </span>
+                </div>
+
+                <div className="w-full h-3 bg-slate-100 rounded-full overflow-hidden flex">
+                  <div
+                    className="h-full bg-teal-600"
+                    style={{
+                      width: `${Math.min(
+                        Math.max(
+                          100 - (audioAnalysis.silence_percentage ?? 0),
+                          0
+                        ),
+                        100
+                      )}%`,
+                    }}
+                  />
+
+                  <div
+                    className="h-full bg-orange-400"
+                    style={{
+                      width: `${Math.min(
+                        Math.max(
+                          audioAnalysis.silence_percentage ?? 0,
+                          0
+                        ),
+                        100
+                      )}%`,
+                    }}
+                  />
+                </div>
+
+                <div className="flex flex-wrap gap-5 mt-3 text-xs">
+                  <span className="flex items-center gap-2 text-slate-600">
+                    <span className="w-2.5 h-2.5 bg-teal-600 rounded-full" />
+                    Estimated Speech
+                  </span>
+
+                  <span className="flex items-center gap-2 text-slate-600">
+                    <span className="w-2.5 h-2.5 bg-orange-400 rounded-full" />
+                    Detected Silence
+                  </span>
+                </div>
+              </div>
+
+              {/* SPEAKING RATE */}
+
+              <div className="bg-slate-50 rounded-xl p-5">
+                <h3 className="font-bold text-[#172554] mb-2">
+                  Speaking Rate
+                </h3>
+
+                {audioAnalysis.speaking_rate_wpm != null ? (
+                  <p className="text-2xl font-bold text-teal-700">
+                    {audioAnalysis.speaking_rate_wpm.toFixed(2)} WPM
+                  </p>
+                ) : (
+                  <p className="text-sm text-slate-500">
+                    Not available. A transcript is required to calculate
+                    speaking rate.
+                  </p>
+                )}
+              </div>
+
+              {/* LONG PAUSE DETAILS */}
+
+              {(audioAnalysis.long_pause_details?.length ?? 0) > 0 && (
+                <div className="border border-slate-100 rounded-xl p-5">
+                  <h3 className="font-bold text-[#172554] mb-4">
+                    Detected Long Pause Details
+                  </h3>
+
+                  <div className="space-y-3">
+                    {audioAnalysis.long_pause_details!
+                      .slice(0, 10)
+                      .map((pause, index) => (
+                        <div
+                          key={`${pause.start_seconds}-${index}`}
+                          className="flex items-center justify-between gap-3 bg-slate-50 rounded-lg p-3"
+                        >
+                          <div>
+                            <p className="text-sm font-semibold text-slate-700">
+                              Pause {index + 1}
+                            </p>
+
+                            <p className="text-xs text-slate-500">
+                              {pause.start_seconds.toFixed(2)}s –{" "}
+                              {pause.end_seconds.toFixed(2)}s
+                            </p>
+                          </div>
+
+                          <span className="text-sm font-bold text-orange-600">
+                            {pause.duration_seconds.toFixed(2)}s
+                          </span>
+                        </div>
+                      ))}
+                  </div>
+
+                  {audioAnalysis.long_pause_details!.length > 10 && (
+                    <p className="text-xs text-slate-500 mt-3">
+                      Showing 10 of{" "}
+                      {audioAnalysis.long_pause_details!.length} detected
+                      long pauses.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* AUDIO LIMITATIONS */}
+
+              <div className="bg-amber-50 border border-amber-100 rounded-xl p-5">
+                <h3 className="font-bold text-amber-900 mb-3">
+                  Audio Analysis Notes & Limitations
+                </h3>
+
+                <ul className="space-y-2">
+                  {(audioAnalysis.limitations ?? []).map((item, index) => (
+                    <li
+                      key={index}
+                      className="flex gap-2 text-sm text-amber-900"
+                    >
+                      <AlertCircle
+                        size={16}
+                        className="shrink-0 mt-0.5"
+                      />
+                      {item}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <p className="text-xs text-slate-400">
+                Silence detection identifies low-volume audio intervals.
+                These intervals do not necessarily represent hesitation or
+                lack of confidence. Background noise, microphone quality and
+                speaking volume can affect the results.
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* ==========================================
+            QUESTION RESPONSES
+        ========================================== */}
+
+        <div className="mb-8">
+          <h2 className="text-xl font-bold text-[#172554] mb-5">
+            Your Responses & Question-wise Evaluation
+          </h2>
+
+          <div className="space-y-5">
+            {currentInterview.questions.map((question, index) => {
+              const answer = (answers[index] || "").trim();
+
+              const savedAnswer = savedSession?.answers?.find(
+                (item) =>
+                  item.question_number === question.question_number
+              );
+
+              const spokenAnswer =
+                savedAnswer?.spoken_transcript?.trim() || "";
+
+              const typedAnswer =
+                savedAnswer?.typed_answer?.trim() || "";
+
+              const questionEvaluation =
+                evaluation?.question_evaluations?.find(
+                  (item) =>
+                    item.question_number === question.question_number
+                );
+
+              return (
+                <div
+                  key={question.question_number}
+                  className="bg-white border border-slate-200 rounded-2xl p-6"
+                >
+                  <div className="flex items-start justify-between gap-4 mb-4">
+                    <div>
+                      <p className="text-xs font-semibold text-teal-700 mb-2">
+                        QUESTION {question.question_number}
+                      </p>
+
+                      <h3 className="text-base font-semibold text-slate-800">
+                        {question.question}
+                      </h3>
+
+                      <div className="flex flex-wrap gap-2 mt-2">
+                        <span className="text-xs text-slate-500">
+                          {question.category}
+                        </span>
+
+                        <span className="text-xs font-medium text-teal-700 bg-teal-50 px-2 py-1 rounded-md">
+                          Skill:{" "}
+                          {question.skill || question.category || "General"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="shrink-0">
+                      {answer ? (
+                        <CheckCircle2 className="text-teal-600" size={22} />
+                      ) : (
+                        <Circle className="text-orange-500" size={22} />
+                      )}
+                    </div>
+                  </div>
+
+                  {/* CANDIDATE ANSWER */}
+
+                  <div className="bg-slate-50 rounded-xl p-4">
+                    <p className="text-xs font-semibold text-slate-500 mb-2">
+                      YOUR ANSWER
+                    </p>
+
+                    <p className="text-sm text-slate-700 whitespace-pre-wrap">
+                      {answer || "No answer submitted."}
                     </p>
                   </div>
-                )}
 
-                {/* Live Speech Captions Overlay */}
-                {cameraEnabled && (
-                  <div className="absolute bottom-4 left-1/2 -translate-x-1/2 w-[92%] z-10 pointer-events-none">
-                    <div className="bg-black/75 backdrop-blur-sm rounded-xl px-4 py-3 text-center shadow-lg">
-                      <div className="flex items-center justify-center gap-2 mb-1">
-                        <span
-                          className={`w-2 h-2 rounded-full ${
-                            speechStatus === "Listening"
-                              ? "bg-red-500 animate-pulse"
-                              : "bg-slate-400"
-                          }`}
-                        />
+                  {/* TYPED ANSWER */}
 
-                        <span className="text-[10px] tracking-widest font-bold text-white/70">
-                          {speechStatus === "Listening"
-                            ? "LIVE CAPTIONS"
-                            : speechStatus.toUpperCase()}
+                  {typedAnswer && (
+                    <div className="bg-blue-50 rounded-xl p-4 mt-3">
+                      <p className="text-xs font-semibold text-blue-700 mb-2">
+                        TYPED ANSWER
+                      </p>
+
+                      <p className="text-sm text-blue-900 whitespace-pre-wrap">
+                        {typedAnswer}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* SPOKEN TRANSCRIPT */}
+
+                  {spokenAnswer && (
+                    <div className="bg-teal-50 rounded-xl p-4 mt-3">
+                      <p className="text-xs font-semibold text-teal-700 mb-2">
+                        SPOKEN TRANSCRIPT
+                      </p>
+
+                      <p className="text-sm text-teal-900 whitespace-pre-wrap">
+                        {spokenAnswer}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* QUESTION EVALUATION */}
+
+                  {questionEvaluation && (
+                    <div className="mt-5 border-t border-slate-100 pt-5 space-y-4">
+                      <div className="flex items-center justify-between">
+                        <h3 className="font-bold text-[#172554]">
+                          AI Evaluation
+                        </h3>
+
+                        <span className={`font-bold ${getScoreColor(questionEvaluation.score)}`}>
+                          {questionEvaluation.score}/100
                         </span>
                       </div>
 
-                      <p className="text-white text-sm md:text-base font-medium leading-relaxed break-words">
-                        {visibleCaptionText ||
-                          (speechStatus === "Listening"
-                            ? "Speak to see your captions here..."
-                            : "Your speech captions will appear here.")}
+                      {renderScoreBar(questionEvaluation.score)}
+
+                      <p className="text-sm font-semibold text-slate-700">
+                        Verdict: {questionEvaluation.verdict}
                       </p>
+
+                      {/* STRENGTHS */}
+
+                      <div>
+                        <p className="text-sm font-semibold text-teal-700 mb-2">
+                          Strengths
+                        </p>
+
+                        <ul className="space-y-2">
+                          {questionEvaluation.strengths.map(
+                            (item, itemIndex) => (
+                              <li
+                                key={itemIndex}
+                                className="text-sm text-slate-600 flex gap-2"
+                              >
+                                <CheckCircle2
+                                  size={16}
+                                  className="text-teal-600 shrink-0 mt-0.5"
+                                />
+                                {item}
+                              </li>
+                            )
+                          )}
+                        </ul>
+                      </div>
+
+                      {/* MISSING POINTS */}
+
+                      <div>
+                        <p className="text-sm font-semibold text-orange-600 mb-2">
+                          Missing Points
+                        </p>
+
+                        <ul className="space-y-2">
+                          {questionEvaluation.missing_points.map(
+                            (item, itemIndex) => (
+                              <li
+                                key={itemIndex}
+                                className="text-sm text-slate-600 flex gap-2"
+                              >
+                                <Circle
+                                  size={15}
+                                  className="text-orange-500 shrink-0 mt-0.5"
+                                />
+                                {item}
+                              </li>
+                            )
+                          )}
+                        </ul>
+                      </div>
+
+                      {/* AI FEEDBACK */}
+
+                      <div className="bg-blue-50 rounded-xl p-4">
+                        <p className="text-sm font-semibold text-blue-900 mb-2">
+                          AI Feedback
+                        </p>
+
+                        <p className="text-sm text-blue-800">
+                          {questionEvaluation.feedback}
+                        </p>
+                      </div>
+
+                      {/* IMPROVED ANSWER */}
+
+                      {questionEvaluation.improved_answer && (
+                        <div className="bg-teal-50 rounded-xl p-4">
+                          <p className="text-sm font-semibold text-teal-900 mb-2">
+                            Suggested Improved Answer
+                          </p>
+
+                          <p className="text-sm text-teal-900 whitespace-pre-wrap">
+                            {questionEvaluation.improved_answer}
+                          </p>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="text-center text-white p-5">
-                <Camera size={45} className="mx-auto mb-3 text-slate-400" />
-
-                <p className="font-semibold">Camera Preview</p>
-
-                <p className="text-xs text-slate-400 mt-2">
-                  Camera stream is not available.
-                </p>
-              </div>
-            )}
-          </div>
-
-          {/* Device Controls */}
-          <div className="flex flex-wrap justify-center items-center gap-3 mt-5">
-            <button
-              onClick={handleToggleCamera}
-              disabled={!mediaStream || isSaving}
-              className={`flex items-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold disabled:opacity-50 ${
-                cameraEnabled
-                  ? "bg-teal-50 text-[#0F766E] border border-teal-200"
-                  : "bg-red-50 text-red-600 border border-red-200"
-              }`}
-            >
-              {cameraEnabled ? (
-                <Camera size={18} />
-              ) : (
-                <CameraOff size={18} />
-              )}
-
-              {cameraEnabled ? "Turn Camera Off" : "Turn Camera On"}
-            </button>
-
-            <button
-              onClick={handleToggleMic}
-              disabled={!mediaStream || isSaving}
-              className={`flex items-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold disabled:opacity-50 ${
-                micEnabled
-                  ? "bg-teal-50 text-[#0F766E] border border-teal-200"
-                  : "bg-red-50 text-red-600 border border-red-200"
-              }`}
-            >
-              {micEnabled ? (
-                <Mic size={18} />
-              ) : (
-                <MicOff size={18} />
-              )}
-
-              {micEnabled ? "Mute Microphone" : "Unmute Microphone"}
-            </button>
-          </div>
-
-          {/* Device Status */}
-          {mediaStream && (
-            <div className="flex justify-center flex-wrap gap-5 mt-4 text-xs">
-              <span className="flex items-center gap-2 text-slate-600">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    cameraEnabled ? "bg-green-500" : "bg-red-500"
-                  }`}
-                />
-
-                Camera {cameraEnabled ? "On" : "Off"}
-              </span>
-
-              <span className="flex items-center gap-2 text-slate-600">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    micEnabled ? "bg-green-500" : "bg-red-500"
-                  }`}
-                />
-
-                Microphone {micEnabled ? "On" : "Muted"}
-              </span>
-            </div>
-          )}
-
-          {/* Speech Recognition Status */}
-          <div className="mt-4 text-center">
-            <p className="text-xs text-slate-500">
-              Speech Recognition:{" "}
-              <span
-                className={`font-semibold ${
-                  speechStatus === "Listening"
-                    ? "text-green-600"
-                    : "text-slate-600"
-                }`}
-              >
-                {speechStatus}
-              </span>
-            </p>
-
-            {speechError && (
-              <p className="text-xs text-red-500 mt-2">
-                {speechError}
-              </p>
-            )}
-          </div>
-
-          {/* Recording Status */}
-          <div className="border-t border-slate-100 mt-5 pt-5">
-            <div className="flex flex-wrap justify-between items-center gap-3">
-              <h3 className="font-bold text-[#172554] text-sm">
-                Interview Recording
-              </h3>
-
-              <div className="flex items-center gap-2">
-                {isRecording && (
-                  <>
-                    <span className="w-2 h-2 bg-red-500 rounded-full animate-pulse" />
-
-                    <span className="text-red-600 text-sm font-semibold">
-                      Recording
-                    </span>
-                  </>
-                )}
-
-                {!isRecording && recordedBlob && (
-                  <span className="text-green-600 text-sm font-semibold">
-                    Recording ready
-                  </span>
-                )}
-
-                {isUploadingRecording && (
-                  <span className="text-blue-600 text-sm font-semibold flex items-center gap-2">
-                    <Loader2 size={15} className="animate-spin" />
-                    Uploading
-                  </span>
-                )}
-
-                <span className="font-mono text-sm font-bold text-[#172554]">
-                  {formatTime(recordingSeconds)}
-                </span>
-              </div>
-            </div>
-
-            {isRecording && (
-              <p className="text-xs text-slate-500 mt-3">
-                Your interview video and audio are being recorded automatically.
-              </p>
-            )}
-
-            {recordingUrl && (
-              <div className="mt-4">
-                <p className="text-sm font-semibold text-[#172554] mb-2">
-                  Recording Preview
-                </p>
-
-                <video
-                  src={recordingUrl}
-                  controls
-                  className="w-full max-w-xl mx-auto rounded-xl bg-black"
-                />
-              </div>
-            )}
-
-            <p className="text-xs text-slate-400 mt-3">
-              Your recording will be uploaded securely when you finish the
-              interview.
-            </p>
-          </div>
-
-          {deviceError && (
-            <div className="mt-4 bg-red-50 border border-red-200 rounded-xl p-3">
-              <p className="text-sm text-red-600 text-center">
-                {deviceError}
-              </p>
-            </div>
-          )}
-
-          <p className="text-xs text-slate-400 text-center mt-4">
-            Camera, microphone and recording start automatically after you
-            enter this room.
-          </p>
-        </div>
-
-        {/* Progress Card */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 mb-6">
-          <div className="flex justify-between items-center mb-3">
-            <span className="text-sm font-semibold text-[#172554]">
-              Interview Progress
-            </span>
-
-            <span className="text-sm font-bold text-[#0F766E]">
-              {currentIndex + 1} / {totalQuestions}
-            </span>
-          </div>
-
-          <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
-            <div
-              className="h-full bg-[#0F766E] rounded-full transition-all duration-300"
-              style={{ width: `${progress}%` }}
-            />
-          </div>
-
-          <div className="flex justify-between mt-3 text-xs text-slate-500">
-            <span>{answeredCount} Answered</span>
-
-            <span>
-              {availableQuestionCount} Questions Available
-            </span>
-          </div>
-        </div>
-
-        {/* Question Card */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 md:p-9">
-          <div className="flex flex-wrap justify-between items-center gap-3 mb-7">
-            <span className="bg-blue-50 text-[#172554] px-4 py-2 rounded-lg text-sm font-bold">
-              Question {currentQuestion.question_number}
-            </span>
-
-            <div className="flex items-center gap-2">
-              <span className="bg-teal-50 text-[#0F766E] px-3 py-2 rounded-lg text-xs font-semibold">
-                {currentQuestion.category}
-              </span>
-
-              <span className="bg-slate-100 text-slate-600 px-3 py-2 rounded-lg text-xs font-semibold capitalize">
-                {currentQuestion.difficulty || interview.difficulty}
-              </span>
-            </div>
-          </div>
-
-          <div className="mb-9">
-            <h2 className="text-xl md:text-2xl font-bold text-[#172554] leading-relaxed">
-              {currentQuestion.question}
-            </h2>
-
-            {currentQuestionTime <= 10 &&
-              currentQuestionTime > 0 && (
-                <p className="text-red-600 text-sm font-semibold mt-4">
-                  Your question time is almost over!
-                </p>
-              )}
-
-            {currentQuestionLocked && (
-              <div className="flex items-center gap-2 text-red-600 text-sm font-semibold mt-4">
-                <Lock size={16} />
-
-                Time is over. This question is locked.
-              </div>
-            )}
-          </div>
-
-          {/* Manual Answer Input */}
-          <div>
-            <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
-              <label
-                htmlFor="interview-answer"
-                className="font-semibold text-[#172554]"
-              >
-                Your Answer
-              </label>
-
-              <span className="text-xs font-medium text-slate-500">
-                Manual typing only
-              </span>
-            </div>
-
-            <textarea
-              id="interview-answer"
-              value={answers[currentIndex] || ""}
-              onChange={(event) =>
-                handleAnswerChange(event.target.value)
-              }
-              disabled={
-                timerFinished ||
-                isSaving ||
-                currentQuestionLocked ||
-                !timersReady
-              }
-              placeholder={
-                currentQuestionLocked
-                  ? "This question's time has expired. Your saved answer cannot be edited."
-                  : "Type your answer here manually..."
-              }
-              rows={8}
-              className="w-full border border-slate-200 rounded-xl p-5 text-sm text-slate-700 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0F766E] focus:border-transparent resize-y disabled:bg-slate-50"
-            />
-
-            <p className="text-xs text-slate-400 mt-2">
-              Your typed answer is saved separately from your spoken
-              transcript. Spoken captions appear inside the camera preview.
-            </p>
-
-            {spokenTranscripts[currentIndex] && (
-              <div className="mt-4 rounded-xl border border-teal-100 bg-teal-50/60 p-4">
-                <p className="text-xs font-bold text-[#0F766E] mb-2">
-                  SPOKEN TRANSCRIPT
-                </p>
-
-                <p className="text-sm text-slate-700 leading-relaxed">
-                  {spokenTranscripts[currentIndex]}
-                </p>
-              </div>
-            )}
-          </div>
-
-          {/* Navigation */}
-          <div className="border-t border-slate-100 mt-8 pt-6 flex flex-wrap justify-between items-center gap-4">
-            <button
-              onClick={handlePrevious}
-              disabled={
-                findPreviousAvailableQuestion(currentIndex) === -1 ||
-                timerFinished ||
-                isSaving ||
-                !timersReady
-              }
-              className="flex items-center gap-2 border border-slate-200 text-slate-600 px-5 py-3 rounded-xl font-semibold text-sm hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <ArrowLeft size={17} />
-              Previous
-            </button>
-
-            <button
-              onClick={handleNext}
-              disabled={
-                findNextAvailableQuestion(currentIndex) === currentIndex ||
-                timerFinished ||
-                isSaving ||
-                !timersReady
-              }
-              className="flex items-center gap-2 bg-[#172554] hover:bg-[#1E3A8A] text-white px-6 py-3 rounded-xl font-semibold text-sm transition disabled:opacity-50"
-            >
-              Next Question
-              <ArrowRight size={17} />
-            </button>
-
-            <button
-              onClick={() => setShowFinishConfirmation(true)}
-              disabled={timerFinished || isSaving || !sessionId}
-              className="flex items-center gap-2 bg-[#0F766E] hover:bg-teal-800 text-white px-6 py-3 rounded-xl font-semibold text-sm transition disabled:opacity-50"
-            >
-              <Flag size={17} />
-              Finish Interview
-            </button>
-          </div>
-        </div>
-
-        {/* Question Navigator */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-5 mt-6">
-          <h3 className="font-bold text-[#172554] mb-4 text-sm">
-            Question Navigator
-          </h3>
-
-          <div className="flex flex-wrap gap-3">
-            {questions.map((question, index) => {
-              const isLocked = isQuestionLocked(index);
-
-              const hasAnswer =
-                !!answers[index]?.trim() ||
-                !!spokenTranscripts[index]?.trim();
-
-              return (
-                <button
-                  key={question.question_number}
-                  onClick={() => {
-                    if (
-                      !isLocked &&
-                      !timerFinished &&
-                      !isSaving
-                    ) {
-                      setCurrentIndex(index);
-                    }
-                  }}
-                  disabled={
-                    isLocked ||
-                    timerFinished ||
-                    isSaving ||
-                    !timersReady
-                  }
-                  title={
-                    isLocked
-                      ? "This question's time has expired"
-                      : `Go to question ${index + 1}`
-                  }
-                  className={`w-10 h-10 rounded-lg text-sm font-bold transition relative disabled:cursor-not-allowed ${
-                    isLocked
-                      ? "bg-red-100 text-red-500 opacity-70"
-                      : currentIndex === index
-                        ? "bg-[#172554] text-white"
-                        : hasAnswer
-                          ? "bg-teal-100 text-[#0F766E]"
-                          : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                  }`}
-                >
-                  {isLocked ? (
-                    <Lock size={15} className="mx-auto" />
-                  ) : (
-                    index + 1
                   )}
-                </button>
+
+                  {isEvaluating && (
+                    <p className="mt-4 text-xs text-slate-400">
+                      AI evaluation is being generated...
+                    </p>
+                  )}
+                </div>
               );
             })}
           </div>
+        </div>
 
-          <div className="flex flex-wrap gap-4 mt-4 text-xs text-slate-500">
-            <span className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded bg-[#172554]" />
-              Current
-            </span>
+        {/* NEXT STEPS */}
 
-            <span className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded bg-teal-100" />
-              Answered
-            </span>
+        <div className="bg-teal-50 border border-teal-100 rounded-2xl p-6 mb-8">
+          <h3 className="font-bold text-[#172554] mb-2">
+            What's Next?
+          </h3>
 
-            <span className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded bg-red-100" />
-              Locked
-            </span>
-          </div>
-
-          <p className="text-xs text-slate-400 mt-4">
-            You can revisit any unlocked question. Its remaining time will
-            be preserved when you navigate away. Expired questions cannot
-            be reopened.
+          <p className="text-sm text-slate-600">
+            Review your AI feedback, focus on the missing concepts and
+            practice the recommended topics to improve your next interview.
           </p>
         </div>
-      </main>
 
-      {/* Finish Confirmation */}
-      {showFinishConfirmation && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-5 z-50">
-          <div className="bg-white rounded-2xl p-7 max-w-md w-full shadow-xl">
-            <div className="bg-teal-50 w-12 h-12 rounded-xl flex items-center justify-center mb-5">
-              <CheckCircle2 size={26} className="text-[#0F766E]" />
-            </div>
+        {/* FOOTER BUTTONS */}
 
-            <h2 className="text-xl font-bold text-[#172554] mb-2">
-              Finish Your Interview?
-            </h2>
+        <div className="flex flex-col sm:flex-row justify-center gap-4">
+          <button
+            onClick={() => navigate("/candidate/interview")}
+            className="flex items-center justify-center gap-2 bg-teal-700 hover:bg-teal-800 text-white px-6 py-3 rounded-xl font-semibold"
+          >
+            <RotateCcw size={18} />
+            Start New Interview
+          </button>
 
-            <p className="text-sm text-slate-500 mb-5">
-              You have answered {answeredCount} out of {totalQuestions}{" "}
-              questions. Unanswered questions will remain blank.
-            </p>
+          <button
+            onClick={() =>
+              navigate(
+                fromHistory
+                  ? "/candidate/interview/history"
+                  : "/candidate/dashboard"
+              )
+            }
+            className="flex items-center justify-center gap-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 px-6 py-3 rounded-xl font-semibold"
+          >
+            <Home size={18} />
 
-            <p className="text-xs text-slate-500 mb-4">
-              Your recording will be stopped and uploaded before your
-              answers are saved.
-            </p>
-
-            {recordedBlob && (
-              <p className="text-xs text-green-600 mb-3">
-                Recording ready:{" "}
-                {(recordedBlob.size / (1024 * 1024)).toFixed(2)} MB
-              </p>
-            )}
-
-            {sessionError && (
-              <p className="text-red-500 text-sm mt-2 mb-3 text-center">
-                {sessionError}
-              </p>
-            )}
-
-            <div className="flex gap-3">
-              <button
-                onClick={() => setShowFinishConfirmation(false)}
-                disabled={isSaving}
-                className="flex-1 border border-slate-200 text-slate-600 py-3 rounded-xl font-semibold text-sm disabled:opacity-50"
-              >
-                Continue
-              </button>
-
-              <button
-                onClick={handleFinish}
-                disabled={isSaving || !sessionId}
-                className="flex-1 bg-[#0F766E] text-white py-3 rounded-xl font-semibold text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
-              >
-                {isSaving ? (
-                  <>
-                    <Loader2 size={16} className="animate-spin" />
-
-                    {isUploadingRecording
-                      ? "Uploading..."
-                      : "Saving..."}
-                  </>
-                ) : (
-                  recordedBlob
-                    ? "Retry / Finish"
-                    : "Finish"
-                )}
-              </button>
-            </div>
-          </div>
+            {fromHistory
+              ? "Back to Interview History"
+              : "Back to Dashboard"}
+          </button>
         </div>
-      )}
+      </main>
     </div>
   );
 }
 
-export default InterviewRoom;
+export default InterviewResult;

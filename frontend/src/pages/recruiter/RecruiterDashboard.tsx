@@ -1,4 +1,3 @@
-
 import { useEffect, useState, useRef } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
@@ -27,6 +26,7 @@ const PAGE_SIZE = 5;
 
 function RecruiterDashboard() {
   const navigate = useNavigate();
+
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const profileRef = useRef<HTMLDivElement>(null);
@@ -43,6 +43,7 @@ function RecruiterDashboard() {
   const [candidatePage, setCandidatePage] = useState(1);
   const [historyPage, setHistoryPage] = useState(1);
 
+  // Fetch recruiter details
   useEffect(() => {
     let isMounted = true;
 
@@ -50,26 +51,35 @@ function RecruiterDashboard() {
       const token = localStorage.getItem("access_token");
 
       if (!token) {
-        if (isMounted) setLoadingUser(false);
+        if (isMounted) {
+          setLoadingUser(false);
+        }
         return;
       }
 
       try {
         const currentUser = await getCurrentUser(token);
-        if (isMounted) setUser(currentUser);
+
+        if (isMounted) {
+          setUser(currentUser);
+        }
       } catch (error) {
         console.error("Unable to fetch recruiter details:", error);
       } finally {
-        if (isMounted) setLoadingUser(false);
+        if (isMounted) {
+          setLoadingUser(false);
+        }
       }
     };
 
     fetchUser();
+
     return () => {
       isMounted = false;
     };
   }, []);
 
+  // Close profile dropdown when clicking outside
   useEffect(() => {
     const handleOutsideClick = (event: MouseEvent) => {
       if (
@@ -82,9 +92,13 @@ function RecruiterDashboard() {
     };
 
     document.addEventListener("mousedown", handleOutsideClick);
-    return () => document.removeEventListener("mousedown", handleOutsideClick);
+
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideClick);
+    };
   }, []);
 
+  // Fetch all candidate interview sessions
   useEffect(() => {
     let isMounted = true;
 
@@ -94,44 +108,63 @@ function RecruiterDashboard() {
         setSessionsError("");
 
         const data = await getAllCandidateSessions();
-        if (isMounted) setInterviewSessions(data);
+
+        if (isMounted) {
+          setInterviewSessions(data);
+        }
       } catch (error) {
         console.error("Failed to fetch interview sessions:", error);
-        if (isMounted) setSessionsError("Unable to load interview sessions.");
+
+        if (isMounted) {
+          setSessionsError("Unable to load interview sessions.");
+        }
       } finally {
-        if (isMounted) setLoadingSessions(false);
+        if (isMounted) {
+          setLoadingSessions(false);
+        }
       }
     };
 
     fetchInterviewSessions();
+
     return () => {
       isMounted = false;
     };
   }, []);
 
+  // Interview statistics
   const totalInterviews = interviewSessions.length;
+
   const completedInterviews = interviewSessions.filter(
     (session) => session.status === "completed"
   ).length;
+
   const inProgressInterviews = interviewSessions.filter(
     (session) => session.status === "in_progress"
   ).length;
 
-  const completedScores = interviewSessions
-    .filter(
-      (session) =>
-        session.status === "completed" &&
-        typeof session.evaluation?.overall_score === "number"
-    )
-    .map((session) => session.evaluation!.overall_score);
+  // Only include valid numeric scores in the average calculation.
+  const completedScores = interviewSessions.flatMap((session) => {
+    if (session.status !== "completed") {
+      return [];
+    }
 
-  const averageScore = completedScores.length
-    ? (
-        completedScores.reduce((total, score) => total + score, 0) /
-        completedScores.length
-      ).toFixed(1)
-    : "N/A";
+    const score = session.evaluation?.overall_score;
 
+    return typeof score === "number" && Number.isFinite(score)
+      ? [score]
+      : [];
+  });
+
+  const averageScore =
+    completedScores.length > 0
+      ? (
+          completedScores.reduce((total, score) => total + score, 0) /
+          completedScores.length
+        ).toFixed(1)
+      : "N/A";
+
+  // Group interview sessions by candidate
   const candidateSessions = Object.values(
     interviewSessions.reduce<
       Record<
@@ -165,7 +198,8 @@ function RecruiterDashboard() {
         groups[candidateId].completed_interviews++;
 
         const score = session.evaluation?.overall_score;
-        if (typeof score === "number") {
+
+        if (typeof score === "number" && Number.isFinite(score)) {
           groups[candidateId].scores.push(score);
         }
       }
@@ -175,21 +209,24 @@ function RecruiterDashboard() {
   )
     .map((candidate) => ({
       ...candidate,
-      average_score: candidate.scores.length
-        ? Number(
-            (
-              candidate.scores.reduce((sum, score) => sum + score, 0) /
-              candidate.scores.length
-            ).toFixed(1)
-          )
-        : null,
+      average_score:
+        candidate.scores.length > 0
+          ? Number(
+              (
+                candidate.scores.reduce((sum, score) => sum + score, 0) /
+                candidate.scores.length
+              ).toFixed(1)
+            )
+          : null,
     }))
     .sort((a, b) => a.candidate_name.localeCompare(b.candidate_name));
 
+  // Pagination
   const candidateTotalPages = Math.max(
     1,
     Math.ceil(candidateSessions.length / PAGE_SIZE)
   );
+
   const historyTotalPages = Math.max(
     1,
     Math.ceil(interviewSessions.length / PAGE_SIZE)
@@ -213,12 +250,15 @@ function RecruiterDashboard() {
     historyPage * PAGE_SIZE
   );
 
+  // Logout
   const handleLogout = () => {
     localStorage.removeItem("access_token");
     navigate("/login", { replace: true });
   };
 
-  const closeSidebar = () => setIsSidebarOpen(false);
+  const closeSidebar = () => {
+    setIsSidebarOpen(false);
+  };
 
   const firstLetter =
     user?.full_name?.trim().charAt(0).toUpperCase() || "R";
@@ -227,6 +267,7 @@ function RecruiterDashboard() {
     ? user.role.charAt(0).toUpperCase() + user.role.slice(1)
     : "Recruiter";
 
+  // Reusable pagination component
   const Pagination = ({
     currentPage,
     totalPages,
@@ -240,6 +281,7 @@ function RecruiterDashboard() {
   }) => {
     const startItem =
       totalItems === 0 ? 0 : (currentPage - 1) * PAGE_SIZE + 1;
+
     const endItem = Math.min(currentPage * PAGE_SIZE, totalItems);
 
     return (
@@ -260,7 +302,8 @@ function RecruiterDashboard() {
             disabled={currentPage === 1}
             className="inline-flex items-center gap-1 px-3 py-2 text-sm border border-gray-200 rounded-lg text-gray-700 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <ChevronLeft size={16} /> Previous
+            <ChevronLeft size={16} />
+            Previous
           </button>
 
           {Array.from({ length: totalPages }, (_, index) => index + 1).map(
@@ -287,7 +330,8 @@ function RecruiterDashboard() {
             disabled={currentPage === totalPages}
             className="inline-flex items-center gap-1 px-3 py-2 text-sm border border-gray-200 rounded-lg text-gray-700 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            Next <ChevronRight size={16} />
+            Next
+            <ChevronRight size={16} />
           </button>
         </div>
       </div>
@@ -307,6 +351,7 @@ function RecruiterDashboard() {
       <aside className="w-64 bg-[#172554] text-white hidden md:flex flex-col shrink-0">
         <div className="p-6 flex items-center gap-3 border-b border-white/10">
           <BrainCircuit size={30} className="text-teal-400" />
+
           <h1 className="text-xl font-bold">
             SmartHire <span className="text-teal-400">AI</span>
           </h1>
@@ -364,6 +409,7 @@ function RecruiterDashboard() {
           <div className="p-6 flex items-center justify-between border-b border-white/10">
             <div className="flex items-center gap-3">
               <BrainCircuit size={30} className="text-teal-400" />
+
               <h1 className="text-xl font-bold">
                 SmartHire <span className="text-teal-400">AI</span>
               </h1>
@@ -447,6 +493,7 @@ function RecruiterDashboard() {
               <h2 className="text-lg sm:text-xl font-bold text-[#172554]">
                 Recruiter Dashboard
               </h2>
+
               <p className="text-xs sm:text-sm text-gray-500">
                 Manage your interview activities
               </p>
@@ -476,6 +523,7 @@ function RecruiterDashboard() {
                   <p className="text-sm font-semibold text-[#172554]">
                     {user?.full_name || "Recruiter"}
                   </p>
+
                   <p className="text-xs text-gray-500">Company Account</p>
                 </div>
 
@@ -494,13 +542,17 @@ function RecruiterDashboard() {
                       <div className="w-12 h-12 rounded-full bg-teal-400 text-[#172554] flex items-center justify-center text-xl font-bold">
                         {firstLetter}
                       </div>
+
                       <div className="min-w-0">
                         <p className="font-semibold truncate">
                           {loadingUser
                             ? "Loading..."
                             : user?.full_name || "Recruiter"}
                         </p>
-                        <p className="text-xs text-gray-300">{displayRole}</p>
+
+                        <p className="text-xs text-gray-300">
+                          {displayRole}
+                        </p>
                       </div>
                     </div>
                   </div>
@@ -508,6 +560,7 @@ function RecruiterDashboard() {
                   <div className="p-4 space-y-4">
                     <div>
                       <p className="text-xs text-gray-500 mb-1">Full Name</p>
+
                       <p className="text-sm font-medium text-[#172554] break-words">
                         {user?.full_name || "Not available"}
                       </p>
@@ -517,6 +570,7 @@ function RecruiterDashboard() {
                       <p className="text-xs text-gray-500 mb-1">
                         Email Address
                       </p>
+
                       <p className="text-sm font-medium text-[#172554] break-all">
                         {user?.email || "Not available"}
                       </p>
@@ -524,6 +578,7 @@ function RecruiterDashboard() {
 
                     <div>
                       <p className="text-xs text-gray-500 mb-1">Role</p>
+
                       <span className="inline-block bg-teal-50 text-teal-800 text-xs font-semibold px-3 py-1 rounded-full">
                         {displayRole}
                       </span>
@@ -537,6 +592,7 @@ function RecruiterDashboard() {
                       >
                         View My Profile
                       </Link>
+
                       <button
                         onClick={handleLogout}
                         className="text-left text-sm text-red-600 hover:text-red-700 font-medium"
@@ -552,10 +608,12 @@ function RecruiterDashboard() {
         </header>
 
         <div className="p-4 sm:p-6 md:p-8">
+          {/* Welcome Section */}
           <div className="mb-8">
             <h1 className="text-2xl font-bold text-[#172554]">
               Welcome, {user?.full_name || "Recruiter"}! 👋
             </h1>
+
             <p className="text-gray-500 mt-2">
               Monitor candidate interviews and performance.
             </p>
@@ -567,7 +625,9 @@ function RecruiterDashboard() {
               <div className="w-12 h-12 bg-blue-50 rounded-lg flex items-center justify-center">
                 <Users className="text-blue-700" size={24} />
               </div>
+
               <p className="text-gray-500 mt-4 text-sm">Total Interviews</p>
+
               <h3 className="text-3xl font-bold text-[#172554] mt-1">
                 {loadingSessions ? "..." : totalInterviews}
               </h3>
@@ -577,9 +637,11 @@ function RecruiterDashboard() {
               <div className="w-12 h-12 bg-green-50 rounded-lg flex items-center justify-center">
                 <FileText className="text-green-700" size={24} />
               </div>
+
               <p className="text-gray-500 mt-4 text-sm">
                 Completed Interviews
               </p>
+
               <h3 className="text-3xl font-bold text-[#172554] mt-1">
                 {loadingSessions ? "..." : completedInterviews}
               </h3>
@@ -589,7 +651,9 @@ function RecruiterDashboard() {
               <div className="w-12 h-12 bg-purple-50 rounded-lg flex items-center justify-center">
                 <BrainCircuit className="text-purple-700" size={24} />
               </div>
+
               <p className="text-gray-500 mt-4 text-sm">In Progress</p>
+
               <h3 className="text-3xl font-bold text-[#172554] mt-1">
                 {loadingSessions ? "..." : inProgressInterviews}
               </h3>
@@ -599,9 +663,11 @@ function RecruiterDashboard() {
               <div className="w-12 h-12 bg-orange-50 rounded-lg flex items-center justify-center">
                 <FileText className="text-orange-700" size={24} />
               </div>
+
               <p className="text-gray-500 mt-4 text-sm">
                 Average Interview Score
               </p>
+
               <h3 className="text-3xl font-bold text-[#172554] mt-1">
                 {loadingSessions
                   ? "..."
@@ -617,6 +683,7 @@ function RecruiterDashboard() {
             <h2 className="text-xl font-bold text-[#172554]">
               Candidate Performance
             </h2>
+
             <p className="text-sm text-gray-500 mt-2">
               Interview history and performance summary of candidates.
             </p>
@@ -643,6 +710,7 @@ function RecruiterDashboard() {
                         <th className="py-3 px-4">Average Score</th>
                       </tr>
                     </thead>
+
                     <tbody>
                       {paginatedCandidates.map((candidate) => (
                         <tr
@@ -653,16 +721,20 @@ function RecruiterDashboard() {
                             <p className="font-medium text-gray-800">
                               {candidate.candidate_name}
                             </p>
+
                             <p className="text-xs text-gray-500 mt-1">
                               {candidate.candidate_email}
                             </p>
                           </td>
+
                           <td className="py-4 px-4">
                             {candidate.total_interviews}
                           </td>
+
                           <td className="py-4 px-4">
                             {candidate.completed_interviews}
                           </td>
+
                           <td className="py-4 px-4 font-semibold text-green-600">
                             {candidate.average_score !== null
                               ? `${candidate.average_score}%`
@@ -689,6 +761,7 @@ function RecruiterDashboard() {
             <h2 className="text-xl font-bold text-[#172554]">
               Interview History
             </h2>
+
             <p className="text-sm text-gray-500 mt-2">
               Detailed records of candidate interview sessions.
             </p>
@@ -718,6 +791,7 @@ function RecruiterDashboard() {
                         <th className="py-3 px-4">Report</th>
                       </tr>
                     </thead>
+
                     <tbody>
                       {paginatedSessions.map((session) => (
                         <tr
@@ -727,12 +801,15 @@ function RecruiterDashboard() {
                           <td className="py-4 pr-4 font-medium text-gray-800">
                             {session.candidate_name}
                           </td>
+
                           <td className="py-4 px-4 capitalize">
                             {session.interview_type}
                           </td>
+
                           <td className="py-4 px-4 capitalize">
                             {session.difficulty}
                           </td>
+
                           <td className="py-4 px-4 text-gray-600">
                             {session.started_at
                               ? new Date(
@@ -740,6 +817,7 @@ function RecruiterDashboard() {
                                 ).toLocaleDateString()
                               : "N/A"}
                           </td>
+
                           <td className="py-4 px-4">
                             <span
                               className={`px-2 py-1 rounded-full text-xs font-medium ${
@@ -751,16 +829,22 @@ function RecruiterDashboard() {
                               {session.status.replace("_", " ")}
                             </span>
                           </td>
+
                           <td className="py-4 px-4 font-semibold">
                             {typeof session.evaluation?.overall_score ===
-                            "number"
+                              "number" &&
+                            Number.isFinite(
+                              session.evaluation.overall_score
+                            )
                               ? `${session.evaluation.overall_score}%`
                               : "N/A"}
                           </td>
+
                           <td className="py-4 px-4">
                             {session.status === "completed" &&
                             session.evaluation ? (
                               <button
+                                type="button"
                                 onClick={() =>
                                   navigate(
                                     `/recruiter/interview-report/${session.id}`

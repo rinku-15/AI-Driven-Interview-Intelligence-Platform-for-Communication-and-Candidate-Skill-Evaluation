@@ -1,4 +1,3 @@
-
 import { useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
@@ -14,6 +13,7 @@ import {
   X,
   ChevronDown,
   ClipboardList,
+  BarChart3,
 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { getCurrentUser, type User as UserType } from "../../api/auth";
@@ -50,6 +50,7 @@ function CandidateDashboard() {
     };
 
     fetchUser();
+
     return () => {
       isMounted = false;
     };
@@ -67,7 +68,9 @@ function CandidateDashboard() {
     };
 
     document.addEventListener("mousedown", handleOutsideClick);
-    return () => document.removeEventListener("mousedown", handleOutsideClick);
+
+    return () =>
+      document.removeEventListener("mousedown", handleOutsideClick);
   }, []);
 
   const handleLogout = () => {
@@ -142,6 +145,14 @@ function CandidateDashboard() {
           >
             <BrainCircuit size={20} />
             Skill Assessment
+          </Link>
+
+          <Link
+            to="/candidate/analytics"
+            className="flex items-center gap-3 p-3 rounded-lg text-gray-300 hover:bg-white/10 transition"
+          >
+            <BarChart3 size={20} />
+            My Analytics
           </Link>
 
           <Link
@@ -242,6 +253,15 @@ function CandidateDashboard() {
             </Link>
 
             <Link
+              to="/candidate/analytics"
+              onClick={closeSidebar}
+              className="flex items-center gap-3 p-3 rounded-lg text-gray-300 hover:bg-white/10 transition"
+            >
+              <BarChart3 size={20} />
+              My Analytics
+            </Link>
+
+            <Link
               to="/profile"
               onClick={closeSidebar}
               className="flex items-center gap-3 p-3 rounded-lg text-gray-300 hover:bg-white/10"
@@ -335,20 +355,25 @@ function CandidateDashboard() {
                       <div className="w-12 h-12 rounded-full bg-teal-400 text-[#172554] flex items-center justify-center text-xl font-bold">
                         {firstLetter}
                       </div>
+
                       <div className="min-w-0">
                         <p className="font-semibold truncate">
                           {loadingUser
                             ? "Loading..."
                             : user?.full_name || "Candidate"}
                         </p>
-                        <p className="text-xs text-gray-300">{displayRole}</p>
+                        <p className="text-xs text-gray-300">
+                          {displayRole}
+                        </p>
                       </div>
                     </div>
                   </div>
 
                   <div className="p-4 space-y-4">
                     <div>
-                      <p className="text-xs text-gray-500 mb-1">Full Name</p>
+                      <p className="text-xs text-gray-500 mb-1">
+                        Full Name
+                      </p>
                       <p className="text-sm font-medium text-[#172554] break-words">
                         {user?.full_name || "Not available"}
                       </p>
@@ -378,6 +403,7 @@ function CandidateDashboard() {
                       >
                         View My Profile
                       </Link>
+
                       <button
                         onClick={handleLogout}
                         className="text-left text-sm text-red-600 hover:text-red-700 font-medium"
@@ -404,17 +430,21 @@ function CandidateDashboard() {
           </div>
 
           {/* Overview Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-6">
+            {/* Resume Card */}
             <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
               <div className="w-12 h-12 bg-teal-50 rounded-lg flex items-center justify-center">
                 <FileText className="text-teal-700" size={24} />
               </div>
+
               <h3 className="text-lg font-semibold text-[#172554] mt-4">
                 Resume Management
               </h3>
+
               <p className="text-sm text-gray-500 mt-2">
                 Manage your resume and profile information.
               </p>
+
               <Link
                 to="/candidate/resume"
                 className="inline-flex items-center gap-2 mt-4 text-sm font-semibold text-teal-700 hover:text-teal-900"
@@ -423,16 +453,20 @@ function CandidateDashboard() {
               </Link>
             </div>
 
+            {/* Mock Interview Card */}
             <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
               <div className="w-12 h-12 bg-blue-50 rounded-lg flex items-center justify-center">
                 <Video className="text-blue-700" size={24} />
               </div>
+
               <h3 className="text-lg font-semibold text-[#172554] mt-4">
                 Mock Interviews
               </h3>
+
               <p className="text-sm text-gray-500 mt-2">
                 Practice interviews and improve your confidence.
               </p>
+
               <Link
                 to="/candidate/interview"
                 className="inline-flex items-center gap-2 mt-4 text-sm font-semibold text-teal-700 hover:text-teal-900"
@@ -441,21 +475,47 @@ function CandidateDashboard() {
               </Link>
             </div>
 
+            {/* Skill Assessment Card */}
             <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
               <div className="w-12 h-12 bg-purple-50 rounded-lg flex items-center justify-center">
                 <BrainCircuit className="text-purple-700" size={24} />
               </div>
+
               <h3 className="text-lg font-semibold text-[#172554] mt-4">
                 Skill Assessment
               </h3>
+
               <p className="text-sm text-gray-500 mt-2">
                 Evaluate your skills through AI-powered assessments.
               </p>
+
               <Link
                 to="/candidate/skill-assessment"
                 className="inline-flex items-center gap-2 mt-4 text-sm font-semibold text-teal-700 hover:text-teal-900"
               >
                 View Skill Assessment <ArrowRight size={16} />
+              </Link>
+            </div>
+
+            {/* Analytics Card */}
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+              <div className="w-12 h-12 bg-indigo-50 rounded-lg flex items-center justify-center">
+                <BarChart3 className="text-indigo-700" size={24} />
+              </div>
+
+              <h3 className="text-lg font-semibold text-[#172554] mt-4">
+                Performance Analytics
+              </h3>
+
+              <p className="text-sm text-gray-500 mt-2">
+                Track your interview scores and monitor your performance.
+              </p>
+
+              <Link
+                to="/candidate/analytics"
+                className="inline-flex items-center gap-2 mt-4 text-sm font-semibold text-teal-700 hover:text-teal-900"
+              >
+                View Analytics <ArrowRight size={16} />
               </Link>
             </div>
           </div>
@@ -465,10 +525,12 @@ function CandidateDashboard() {
             <h2 className="text-2xl font-bold">
               Your Career Journey Starts Here!
             </h2>
+
             <p className="text-gray-200 mt-3 max-w-xl">
               SmartHire AI will help you prepare for interviews, evaluate your
               skills and move closer to your career goals.
             </p>
+
             <button
               onClick={() => navigate("/candidate/resume")}
               className="mt-6 bg-white text-[#0F766E] px-5 py-3 rounded-lg font-semibold flex items-center gap-2"

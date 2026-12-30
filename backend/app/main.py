@@ -1,13 +1,14 @@
 
+from contextlib import asynccontextmanager
 
-
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app.database import engine, Base
 
 # Import all required models
+# These imports register models with SQLAlchemy metadata.
 from app.models import (
     User,
     Resume,
@@ -22,24 +23,33 @@ from app.routes.auth_routes import router as auth_router
 from app.routes.resume_routes import router as resume_router
 from app.routes.resume_ai_routes import router as resume_ai_router
 from app.routes.interview_ai_routes import router as interview_ai_router
-from app.routes.interview_sessions_routes import router as interview_sessions_router
+from app.routes.interview_sessions_routes import (
+    router as interview_sessions_router,
+)
 from app.routes.users import router as users_router
 from app.routes.admin_recruiters import router as admin_recruiters_router
 from app.routes.admin_activity_routes import router as admin_activity_router
 from app.routes.admin_analytics_routes import router as admin_analytics_router
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Create database tables during application startup.
+    # For production, use Alembic migrations.
+    Base.metadata.create_all(bind=engine)
+
+    yield
+
+    # Application shutdown
+    engine.dispose()
+
+
 app = FastAPI(
     title="SmartHire AI",
     description="AI-Driven Interview Intelligence Platform",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
-
-
-# Create database tables if they do not exist
-@app.on_event("startup")
-def create_database_tables():
-    Base.metadata.create_all(bind=engine)
 
 
 # CORS Configuration
@@ -53,7 +63,7 @@ app.add_middleware(
     ],
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"]
+    allow_headers=["*"],
 )
 
 
@@ -69,27 +79,25 @@ app.include_router(admin_activity_router)
 app.include_router(admin_analytics_router)
 
 
-@app.get("/models-check")
-def models_check():
-    return {
-        "tables": list(Base.metadata.tables.keys()),
-        "status": "Models registered successfully"
-    }
-
-
+# Root endpoint
 @app.get("/")
 def home():
     return {
         "message": "Welcome to SmartHire AI Backend!",
-        "status": "Running Successfully"
+        "status": "Running Successfully",
     }
 
 
+# Health check endpoint
 @app.get("/health")
 def health_check():
-    return {"status": "healthy"}
+    return {
+        "status": "healthy",
+        "application": "SmartHire AI",
+    }
 
 
+# Database connection check
 @app.get("/db-check")
 def database_check():
     try:
@@ -99,12 +107,21 @@ def database_check():
         return {
             "message": "PostgreSQL connected successfully!",
             "database": "smarthire_ai",
-            "status": "connected"
+            "status": "connected",
         }
 
     except Exception:
         return {
             "message": "Database connection failed",
-            "status": "disconnected"
+            "database": "smarthire_ai",
+            "status": "disconnected",
         }
 
+
+# Registered models check
+@app.get("/models-check")
+def models_check():
+    return {
+        "tables": list(Base.metadata.tables.keys()),
+        "status": "Models registered successfully",
+    }

@@ -754,15 +754,38 @@ def evaluate_interview_answers(
             detail="Complete the interview before evaluating answers"
         )
 
-    # Return cached evaluation unless refresh is requested.
-    if session.evaluation and not request.force_refresh:
+    # Reuse the cache only when a real answer evaluation exists.
+    # Media/communication analysis alone must not block AI answer evaluation.
+    existing_evaluation = (
+        session.evaluation
+        if isinstance(session.evaluation, dict)
+        else {}
+    )
+
+    existing_category_scores = existing_evaluation.get("category_scores")
+    existing_question_evaluations = existing_evaluation.get(
+        "question_evaluations"
+    )
+
+    has_complete_answer_evaluation = (
+        isinstance(existing_evaluation.get("overall_score"), (int, float))
+        and not isinstance(existing_evaluation.get("overall_score"), bool)
+        and isinstance(existing_category_scores, dict)
+        and isinstance(existing_category_scores.get("communication"), (int, float))
+        and isinstance(existing_category_scores.get("technical_relevance"), (int, float))
+        and isinstance(existing_category_scores.get("professionalism"), (int, float))
+        and isinstance(existing_question_evaluations, list)
+        and len(existing_question_evaluations) > 0
+    )
+
+    if has_complete_answer_evaluation and not request.force_refresh:
         return {
             "message": "Existing interview evaluation loaded successfully",
             "candidate_id": current_user.id,
             "session_id": session.id,
             "total_questions": len(session.questions or []),
             "ai_provider": "Saved evaluation",
-            **session.evaluation
+            **existing_evaluation
         }
 
     gemini_api_key = os.getenv("GEMINI_API_KEY")
@@ -861,12 +884,15 @@ def evaluate_interview_answers(
                 "Provide a correct and relevant explanation."
             ]
 
-        if question_number in saved_answers:
-            answer = saved_answers[question_number]
-        else:
-            answer = str(
-                request_question.get("answer") or ""
-            ).strip()
+        # Prefer a non-empty answer already saved in the session.
+        # If the saved manual answer is empty, accept the answer supplied
+        # in this evaluation request (for example, a spoken transcript).
+        saved_answer = saved_answers.get(question_number, "")
+        requested_answer = str(
+            request_question.get("answer") or ""
+        ).strip()
+
+        answer = saved_answer if saved_answer else requested_answer
 
         all_questions.append({
             "question_number": question_number,

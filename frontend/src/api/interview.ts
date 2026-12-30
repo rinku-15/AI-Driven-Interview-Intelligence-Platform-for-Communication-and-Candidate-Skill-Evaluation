@@ -96,6 +96,13 @@ export interface SkillWiseScore {
   rating: string;
 }
 
+export interface InterviewCategoryScores {
+  communication: number;
+  technical_relevance: number;
+  professionalism: number;
+  confidence: number | null;
+}
+
 export interface InterviewEvaluationResponse {
   message?: string;
   candidate_id?: number;
@@ -106,12 +113,7 @@ export interface InterviewEvaluationResponse {
   overall_score: number;
   rating: string;
 
-  category_scores: {
-    communication: number;
-    technical_relevance: number;
-    professionalism: number;
-    confidence: number | null;
-  };
+  category_scores: InterviewCategoryScores;
 
   question_evaluations: QuestionEvaluation[];
 
@@ -246,7 +248,6 @@ export interface VideoAnalysisResponse {
   total_decoded_frames: number;
   sampled_frames: number;
 
-  // Supports both old and new backend field names.
   face_detected_frames?: number;
   detected_frames?: number;
 
@@ -281,12 +282,18 @@ export interface VideoAnalysisAPIResponse {
 export const analyzeInterviewVideo = async (
   sessionId: number
 ): Promise<VideoAnalysisAPIResponse> => {
+  const token = localStorage.getItem("access_token");
+
+  if (!token) {
+    throw new Error("Please login first");
+  }
+
   const response = await API.post(
     `/api/interview-sessions/${sessionId}/analyze-video`,
     {},
     {
       headers: {
-        Authorization: `Bearer ${localStorage.getItem("access_token")}`,
+        Authorization: `Bearer ${token}`,
       },
       timeout: 180000,
     }
@@ -299,7 +306,9 @@ export const analyzeInterviewVideo = async (
 // INTERVIEW SESSION MANAGEMENT
 // ==========================================
 
-export type InterviewSessionStatus = "in_progress" | "completed";
+export type InterviewSessionStatus =
+  | "in_progress"
+  | "completed";
 
 export interface InterviewSessionCreateRequest {
   interview_type: string;
@@ -316,8 +325,36 @@ export interface InterviewSessionAnswer {
 
 export interface InterviewSessionUpdateRequest {
   answers?: InterviewSessionAnswer[];
-  evaluation?: InterviewEvaluationResponse;
   status?: InterviewSessionStatus;
+}
+
+// Stored evaluation can contain partial results while
+// audio/video/communication analysis is being saved.
+export interface InterviewSessionEvaluation {
+  message?: string;
+  candidate_id?: number;
+  session_id?: number;
+  total_questions?: number;
+  ai_provider?: string;
+
+  overall_score?: number;
+  rating?: string;
+
+  category_scores?: InterviewCategoryScores;
+
+  question_evaluations?: QuestionEvaluation[];
+
+  skill_wise_scores?: Record<string, SkillWiseScore>;
+
+  overall_strengths?: string[];
+  areas_to_improve?: string[];
+  recommendations?: string[];
+
+  communication_analysis?: CommunicationAnalysisResponse;
+
+  video_analysis?: VideoAnalysisResponse;
+
+  audio_analysis?: AudioAnalysisResponse;
 }
 
 export interface InterviewSessionResponse {
@@ -332,11 +369,7 @@ export interface InterviewSessionResponse {
   questions: InterviewQuestion[] | null;
   answers: InterviewSessionAnswer[] | null;
 
-  evaluation: (InterviewEvaluationResponse & {
-    communication_analysis?: CommunicationAnalysisResponse;
-    video_analysis?: VideoAnalysisResponse;
-    audio_analysis?: AudioAnalysisResponse;
-  }) | null;
+  evaluation: InterviewSessionEvaluation | null;
 
   started_at: string;
   completed_at: string | null;

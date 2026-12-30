@@ -36,7 +36,7 @@ from app.services.audio_analysis import (
 
 router = APIRouter(
     prefix="/api/interview-sessions",
-    tags=["Interview Sessions"]
+    tags=["Interview Sessions"],
 )
 
 
@@ -45,11 +45,10 @@ router = APIRouter(
 # =========================================================
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-
 RECORDING_DIR = BACKEND_DIR / "storage" / "interview_recordings"
 
-MAX_RECORDING_SIZE = 100 * 1024 * 1024  # 100 MB
-CHUNK_SIZE = 1024 * 1024  # 1 MB
+MAX_RECORDING_SIZE = 100 * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
 
 ALLOWED_MIME_TYPES = {
     "video/webm": "webm",
@@ -59,8 +58,7 @@ ALLOWED_MIME_TYPES = {
 
 def ensure_recording_table(db: Session):
     """
-    Creates a separate recording metadata table.
-    Existing application tables are not modified.
+    Creates the recording metadata table if it does not exist.
     """
 
     db.execute(
@@ -85,6 +83,61 @@ def ensure_recording_table(db: Session):
     )
 
 
+def get_candidate_session(
+    session_id: int,
+    candidate_id: int,
+    db: Session,
+):
+    """
+    Returns a session only if it belongs to the logged-in candidate.
+    """
+
+    session = (
+        db.query(InterviewSession)
+        .filter(
+            InterviewSession.id == session_id,
+            InterviewSession.candidate_id == candidate_id,
+        )
+        .first()
+    )
+
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Interview session not found.",
+        )
+
+    return session
+
+
+def collect_session_transcript(session):
+    """
+    Collects browser speech-recognition transcripts from saved answers.
+    The transcript is used for analysis only.
+    It is not inserted into the candidate's answer text.
+    """
+
+    transcript_parts = []
+    answers = session.answers or []
+
+    if not isinstance(answers, list):
+        return None
+
+    for answer_item in answers:
+        if not isinstance(answer_item, dict):
+            continue
+
+        spoken_text = answer_item.get("spoken_transcript")
+
+        if isinstance(spoken_text, str) and spoken_text.strip():
+            transcript_parts.append(spoken_text.strip())
+
+    if not transcript_parts:
+        return None
+
+    return " ".join(transcript_parts)
+
+
 # =========================================================
 # 1. CREATE INTERVIEW SESSION
 # =========================================================
@@ -92,12 +145,12 @@ def ensure_recording_table(db: Session):
 @router.post(
     "/",
     response_model=InterviewSessionResponse,
-    status_code=status.HTTP_201_CREATED
+    status_code=status.HTTP_201_CREATED,
 )
 def create_interview_session(
     session_data: InterviewSessionCreate,
     db: Session = Depends(get_db),
-    current_user=Depends(require_roles("candidate"))
+    current_user=Depends(require_roles("candidate")),
 ):
     new_session = InterviewSession(
         candidate_id=current_user.id,
@@ -105,7 +158,7 @@ def create_interview_session(
         difficulty=session_data.difficulty,
         questions=session_data.questions,
         answers=[],
-        status="in_progress"
+        status="in_progress",
     )
 
     db.add(new_session)
@@ -121,16 +174,16 @@ def create_interview_session(
 
 @router.get(
     "/my-sessions",
-    response_model=list[InterviewSessionResponse]
+    response_model=list[InterviewSessionResponse],
 )
 def get_my_sessions(
     db: Session = Depends(get_db),
-    current_user=Depends(require_roles("candidate"))
+    current_user=Depends(require_roles("candidate")),
 ):
     sessions = (
         db.query(InterviewSession)
         .filter(
-            InterviewSession.candidate_id == current_user.id
+            InterviewSession.candidate_id == current_user.id,
         )
         .order_by(InterviewSession.started_at.desc())
         .all()
@@ -140,43 +193,59 @@ def get_my_sessions(
 
 
 # =========================================================
-# 3. RECRUITER: GET ALL CANDIDATE INTERVIEW SESSIONS
+# 3. RECRUITER: GET COMPLETED CANDIDATE INTERVIEW SESSIONS
 # =========================================================
 
 @router.get(
     "/recruiter/all-sessions",
-    response_model=list[RecruiterInterviewSessionResponse]
+    response_model=list[RecruiterInterviewSessionResponse],
 )
 def get_all_candidate_sessions(
     db: Session = Depends(get_db),
-    current_user=Depends(require_roles("recruiter"))
+    current_user=Depends(require_roles("recruiter")),
 ):
+    """
+    Returns completed interview sessions for recruiters.
+
+    Every authenticated recruiter can view completed
+    candidate interviews because candidate-recruiter
+    assignment is not implemented in this project.
+    """
+
     sessions = (
-        db.query(InterviewSession, User.full_name, User.email)
+        db.query(
+            InterviewSession,
+            User.full_name,
+            User.email,
+        )
         .join(
             User,
-            InterviewSession.candidate_id == User.id
+            User.id == InterviewSession.candidate_id,
         )
-        .order_by(InterviewSession.started_at.desc())
+        .filter(
+            User.role == "candidate",
+            InterviewSession.status == "completed",
+        )
+        .order_by(
+            InterviewSession.completed_at.desc()
+        )
         .all()
     )
 
-    result = []
+    results = []
 
-    for session, candidate_name, candidate_email in sessions:
+    for interview_session, candidate_name, candidate_email in sessions:
 
-        session_data = {
-            column.name: getattr(session, column.name)
-            for column in InterviewSession.__table__.columns
-        }
+        session_data = InterviewSessionResponse.model_validate(
+            interview_session
+        ).model_dump()
 
         session_data["candidate_name"] = candidate_name
         session_data["candidate_email"] = candidate_email
 
-        result.append(session_data)
+        results.append(session_data)
 
-    return result
-
+    return results
 
 # =========================================================
 # 4. GET SINGLE INTERVIEW SESSION
@@ -184,29 +253,18 @@ def get_all_candidate_sessions(
 
 @router.get(
     "/{session_id}",
-    response_model=InterviewSessionResponse
+    response_model=InterviewSessionResponse,
 )
 def get_interview_session(
     session_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(require_roles("candidate"))
+    current_user=Depends(require_roles("candidate")),
 ):
-    session = (
-        db.query(InterviewSession)
-        .filter(
-            InterviewSession.id == session_id,
-            InterviewSession.candidate_id == current_user.id
-        )
-        .first()
+    return get_candidate_session(
+        session_id=session_id,
+        candidate_id=current_user.id,
+        db=db,
     )
-
-    if not session:
-        raise HTTPException(
-            status_code=404,
-            detail="Interview session not found"
-        )
-
-    return session
 
 
 # =========================================================
@@ -215,36 +273,33 @@ def get_interview_session(
 
 @router.patch(
     "/{session_id}",
-    response_model=InterviewSessionResponse
+    response_model=InterviewSessionResponse,
 )
 def update_interview_session(
     session_id: int,
     session_data: InterviewSessionUpdate,
     db: Session = Depends(get_db),
-    current_user=Depends(require_roles("candidate"))
+    current_user=Depends(require_roles("candidate")),
 ):
-    session = (
-        db.query(InterviewSession)
-        .filter(
-            InterviewSession.id == session_id,
-            InterviewSession.candidate_id == current_user.id
-        )
-        .first()
+    session = get_candidate_session(
+        session_id=session_id,
+        candidate_id=current_user.id,
+        db=db,
     )
-
-    if not session:
-        raise HTTPException(
-            status_code=404,
-            detail="Interview session not found"
-        )
 
     if session.status == "completed":
         raise HTTPException(
-            status_code=400,
-            detail="Completed interview cannot be modified"
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Completed interview cannot be modified.",
         )
 
     update_data = session_data.model_dump(exclude_unset=True)
+
+    if not update_data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No valid update fields provided.",
+        )
 
     for field, value in update_data.items():
         setattr(session, field, value)
@@ -252,8 +307,16 @@ def update_interview_session(
     if update_data.get("status") == "completed":
         session.completed_at = datetime.now(timezone.utc)
 
-    db.commit()
-    db.refresh(session)
+    try:
+        db.commit()
+        db.refresh(session)
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not update interview session.",
+        )
 
     return session
 
@@ -267,27 +330,18 @@ async def upload_interview_recording(
     session_id: int,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user=Depends(require_roles("candidate"))
+    current_user=Depends(require_roles("candidate")),
 ):
-    session = (
-        db.query(InterviewSession)
-        .filter(
-            InterviewSession.id == session_id,
-            InterviewSession.candidate_id == current_user.id
-        )
-        .first()
+    session = get_candidate_session(
+        session_id=session_id,
+        candidate_id=current_user.id,
+        db=db,
     )
-
-    if not session:
-        raise HTTPException(
-            status_code=404,
-            detail="Interview session not found"
-        )
 
     if session.status != "in_progress":
         raise HTTPException(
-            status_code=400,
-            detail="Recording can only be uploaded for an in-progress interview."
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Recording can only be uploaded for an in-progress interview.",
         )
 
     mime_type = (
@@ -299,8 +353,8 @@ async def upload_interview_recording(
 
     if mime_type not in ALLOWED_MIME_TYPES:
         raise HTTPException(
-            status_code=415,
-            detail="Unsupported recording format. Please upload WebM or MP4."
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Unsupported recording format. Please upload WebM or MP4.",
         )
 
     extension = ALLOWED_MIME_TYPES[mime_type]
@@ -308,23 +362,18 @@ async def upload_interview_recording(
     RECORDING_DIR.mkdir(parents=True, exist_ok=True)
 
     generated_filename = f"{uuid4().hex}.{extension}"
-
     final_path = RECORDING_DIR / generated_filename
-
     temporary_path = RECORDING_DIR / f"{generated_filename}.part"
 
     total_size = 0
     old_storage_path = None
 
     try:
-
-        # Stream upload in chunks instead of loading
-        # the full recording into memory.
+        # Stream upload in chunks to avoid loading the full
+        # recording into memory.
 
         with open(temporary_path, "wb") as destination:
-
             while True:
-
                 chunk = await file.read(CHUNK_SIZE)
 
                 if not chunk:
@@ -334,19 +383,17 @@ async def upload_interview_recording(
 
                 if total_size > MAX_RECORDING_SIZE:
                     raise HTTPException(
-                        status_code=413,
-                        detail="Recording is too large. Maximum allowed size is 100 MB."
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail="Recording is too large. Maximum allowed size is 100 MB.",
                     )
 
                 destination.write(chunk)
 
         if total_size == 0:
             raise HTTPException(
-                status_code=400,
-                detail="Uploaded recording is empty."
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded recording is empty.",
             )
-
-        # Rename after complete upload.
 
         temporary_path.replace(final_path)
 
@@ -360,15 +407,15 @@ async def upload_interview_recording(
                 WHERE session_id = :session_id
                 """
             ),
-            {"session_id": session_id}
+            {"session_id": session_id},
         ).first()
 
         if existing:
             old_storage_path = existing.storage_path
 
-        safe_original_filename = (
-            Path(file.filename or "interview-recording").name[:255]
-        )
+        safe_original_filename = Path(
+            file.filename or "interview-recording"
+        ).name[:255]
 
         relative_storage_path = (
             Path("storage")
@@ -414,23 +461,26 @@ async def upload_interview_recording(
                 "original_filename": safe_original_filename,
                 "mime_type": mime_type,
                 "file_size": total_size,
-            }
+            },
         )
 
         db.commit()
 
-        # Delete previous recording only after DB commit succeeds.
+        # Delete the previous recording only after the new
+        # recording and its metadata have been committed.
 
         if old_storage_path:
+            old_path = (BACKEND_DIR / old_storage_path).resolve()
 
-            old_path = (
-                BACKEND_DIR / old_storage_path
-            ).resolve()
-
-            if old_path.is_relative_to(RECORDING_DIR.resolve()):
-
-                if old_path.exists() and old_path != final_path:
+            if (
+                old_path.is_relative_to(RECORDING_DIR.resolve())
+                and old_path.is_file()
+                and old_path != final_path
+            ):
+                try:
                     old_path.unlink()
+                except OSError:
+                    pass
 
         return {
             "message": "Interview recording uploaded successfully.",
@@ -441,7 +491,6 @@ async def upload_interview_recording(
         }
 
     except Exception:
-
         db.rollback()
 
         if final_path.exists():
@@ -450,7 +499,6 @@ async def upload_interview_recording(
         raise
 
     finally:
-
         if temporary_path.exists():
             temporary_path.unlink()
 
@@ -465,22 +513,13 @@ async def upload_interview_recording(
 def get_interview_recording(
     session_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(require_roles("candidate"))
+    current_user=Depends(require_roles("candidate")),
 ):
-    session = (
-        db.query(InterviewSession)
-        .filter(
-            InterviewSession.id == session_id,
-            InterviewSession.candidate_id == current_user.id
-        )
-        .first()
+    get_candidate_session(
+        session_id=session_id,
+        candidate_id=current_user.id,
+        db=db,
     )
-
-    if not session:
-        raise HTTPException(
-            status_code=404,
-            detail="Interview session not found"
-        )
 
     ensure_recording_table(db)
 
@@ -496,29 +535,27 @@ def get_interview_recording(
         {
             "session_id": session_id,
             "candidate_id": current_user.id,
-        }
+        },
     ).first()
 
     if not recording:
         raise HTTPException(
-            status_code=404,
-            detail="Recording not found for this interview."
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Recording not found for this interview.",
         )
 
-    recording_path = (
-        BACKEND_DIR / recording.storage_path
-    ).resolve()
+    recording_path = (BACKEND_DIR / recording.storage_path).resolve()
 
     if not recording_path.is_relative_to(RECORDING_DIR.resolve()):
         raise HTTPException(
-            status_code=403,
-            detail="Invalid recording path."
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid recording path.",
         )
 
     if not recording_path.is_file():
         raise HTTPException(
-            status_code=404,
-            detail="Recording file is missing from storage."
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Recording file is missing from storage.",
         )
 
     return FileResponse(
@@ -536,32 +573,25 @@ def get_interview_recording(
 def analyze_interview_session_video(
     session_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(require_roles("candidate"))
+    current_user=Depends(require_roles("candidate")),
 ):
-
     # -----------------------------------------------------
     # CHECK INTERVIEW SESSION
     # -----------------------------------------------------
 
-    session = (
-        db.query(InterviewSession)
-        .filter(
-            InterviewSession.id == session_id,
-            InterviewSession.candidate_id == current_user.id
-        )
-        .first()
+    session = get_candidate_session(
+        session_id=session_id,
+        candidate_id=current_user.id,
+        db=db,
     )
-
-    if not session:
-        raise HTTPException(
-            status_code=404,
-            detail="Interview session not found."
-        )
 
     if session.status != "completed":
         raise HTTPException(
-            status_code=400,
-            detail="Video and audio analysis is available only after the interview is completed."
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Video and audio analysis is available only "
+                "after the interview is completed."
+            ),
         )
 
     # -----------------------------------------------------
@@ -582,31 +612,27 @@ def analyze_interview_session_video(
         {
             "session_id": session_id,
             "candidate_id": current_user.id,
-        }
+        },
     ).first()
 
     if not recording:
         raise HTTPException(
-            status_code=404,
-            detail="Recording not found for this interview."
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Recording not found for this interview.",
         )
 
-    recording_path = (
-        BACKEND_DIR / recording.storage_path
-    ).resolve()
-
-    # Prevent paths outside the dedicated recording directory.
+    recording_path = (BACKEND_DIR / recording.storage_path).resolve()
 
     if not recording_path.is_relative_to(RECORDING_DIR.resolve()):
         raise HTTPException(
-            status_code=403,
-            detail="Invalid recording path."
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid recording path.",
         )
 
     if not recording_path.is_file():
         raise HTTPException(
-            status_code=404,
-            detail="Recording file is missing from storage."
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Recording file is missing from storage.",
         )
 
     # -----------------------------------------------------
@@ -614,27 +640,28 @@ def analyze_interview_session_video(
     # -----------------------------------------------------
 
     try:
-
-        video_result = analyze_interview_video(
-            str(recording_path)
-        )
+        video_result = analyze_interview_video(str(recording_path))
 
     except FileNotFoundError:
-
         raise HTTPException(
-            status_code=404,
-            detail="Interview recording file was not found."
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Interview recording file was not found.",
         )
 
     except (ValueError, RuntimeError) as exc:
-
         raise HTTPException(
-            status_code=422,
-            detail=f"Video analysis could not be completed: {str(exc)}"
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Video analysis could not be completed: {str(exc)}",
         )
 
     # -----------------------------------------------------
-    # 2. AUDIO ANALYSIS
+    # 2. COLLECT SPEECH TRANSCRIPT
+    # -----------------------------------------------------
+
+    combined_transcript = collect_session_transcript(session)
+
+    # -----------------------------------------------------
+    # 3. AUDIO ANALYSIS
     # -----------------------------------------------------
 
     audio_result = {
@@ -642,25 +669,18 @@ def analyze_interview_session_video(
         "reason": "Audio analysis could not be completed.",
         "limitations": [
             "Silence does not necessarily indicate hesitation.",
-            "Audio pauses cannot independently establish psychological confidence."
-        ]
+            "Audio pauses cannot independently establish psychological confidence.",
+        ],
     }
 
     try:
-
         if not FFMPEG_PATH:
-            raise FileNotFoundError(
-                "FFmpeg executable was not found."
-            )
-
-        # Create temporary directory.
-        # Extracted WAV is automatically deleted afterward.
+            raise FileNotFoundError("FFmpeg executable was not found.")
 
         with tempfile.TemporaryDirectory() as temp_dir:
-
             wav_path = Path(temp_dir) / "interview_audio.wav"
 
-            # Extract mono 16 kHz WAV from video recording.
+            # Extract mono 16 kHz WAV from the video recording.
 
             subprocess.run(
                 [
@@ -675,63 +695,61 @@ def analyze_interview_session_video(
                     "16000",
                     "-c:a",
                     "pcm_s16le",
-                    str(wav_path)
+                    str(wav_path),
                 ],
                 capture_output=True,
                 text=True,
                 check=True,
-                timeout=600
+                timeout=600,
             )
 
-            # Run audio analysis.
+            # Pass the collected transcript to the audio service.
+            # This enables transcript-dependent analysis where supported.
 
             audio_result = analyze_interview_audio(
-                audio_path=str(wav_path)
+                audio_path=str(wav_path),
+                transcript=combined_transcript,
             )
 
     except FileNotFoundError:
-
         audio_result = {
             "status": "unavailable",
             "reason": "FFmpeg executable or audio file was not found.",
             "limitations": [
-                "Audio extraction could not be performed."
-            ]
+                "Audio extraction could not be performed.",
+            ],
         }
 
     except subprocess.CalledProcessError:
-
         audio_result = {
             "status": "unavailable",
             "reason": "Audio stream could not be extracted from the recording.",
             "limitations": [
-                "The recording may not contain a supported audio stream."
-            ]
+                "The recording may not contain a supported audio stream.",
+            ],
         }
 
     except subprocess.TimeoutExpired:
-
         audio_result = {
             "status": "failed",
             "reason": "Audio extraction timed out.",
             "limitations": [
-                "The recording took too long to process."
-            ]
+                "The recording took too long to process.",
+            ],
         }
 
     except Exception as exc:
-
         audio_result = {
             "status": "failed",
             "reason": str(exc),
             "limitations": [
                 "Audio analysis could not be completed.",
-                "Video analysis results are still available."
-            ]
+                "Video analysis results are still available.",
+            ],
         }
 
     # -----------------------------------------------------
-    # 3. SAVE RESULTS IN EXISTING EVALUATION
+    # 4. SAVE RESULTS IN EXISTING EVALUATION
     # -----------------------------------------------------
 
     existing_evaluation = session.evaluation or {}
@@ -739,37 +757,34 @@ def analyze_interview_session_video(
     if not isinstance(existing_evaluation, dict):
         existing_evaluation = {}
 
-    # Preserve existing AI evaluation and communication analysis.
-
     updated_evaluation = dict(existing_evaluation)
 
     updated_evaluation["video_analysis"] = video_result
-
     updated_evaluation["audio_analysis"] = audio_result
 
     session.evaluation = updated_evaluation
 
     # -----------------------------------------------------
-    # 4. COMMIT RESULTS
+    # 5. COMMIT RESULTS
     # -----------------------------------------------------
 
     try:
-
         db.commit()
-
         db.refresh(session)
 
     except Exception:
-
         db.rollback()
 
         raise HTTPException(
-            status_code=500,
-            detail="Audio/video analysis was completed, but saving the result failed."
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=(
+                "Audio/video analysis was completed, "
+                "but saving the result failed."
+            ),
         )
 
     # -----------------------------------------------------
-    # 5. RETURN RESPONSE
+    # 6. RETURN RESPONSE
     # -----------------------------------------------------
 
     return {

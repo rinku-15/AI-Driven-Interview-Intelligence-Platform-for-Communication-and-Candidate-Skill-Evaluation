@@ -1,10 +1,19 @@
 
-from pydantic import BaseModel, EmailStr, Field, ConfigDict, model_validator
+from pydantic import (
+    BaseModel,
+    EmailStr,
+    Field,
+    ConfigDict,
+    model_validator,
+)
 from typing import Any, Literal
 from datetime import datetime
 
 
-# User Registration Schema
+# =====================================================
+# USER SCHEMAS
+# =====================================================
+
 class UserCreate(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=100)
     email: EmailStr
@@ -12,13 +21,11 @@ class UserCreate(BaseModel):
     role: Literal["candidate", "recruiter"]
 
 
-# User Login Schema
 class UserLogin(BaseModel):
     email: EmailStr
     password: str
 
 
-# User Response Schema
 class UserResponse(BaseModel):
     id: int
     full_name: str
@@ -30,23 +37,24 @@ class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-# JWT Token Response Schema
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
 
 
-# Update User Profile Schema
+# =====================================================
+# USER PROFILE SCHEMAS
+# =====================================================
+
 class UserProfileUpdate(BaseModel):
     full_name: str | None = Field(
         default=None,
         min_length=2,
-        max_length=100
+        max_length=100,
     )
     email: EmailStr | None = None
 
 
-# Change Password Schema
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(..., min_length=1)
     new_password: str = Field(..., min_length=8)
@@ -55,20 +63,26 @@ class ChangePasswordRequest(BaseModel):
     @model_validator(mode="after")
     def validate_passwords(self):
         if self.new_password != self.confirm_password:
-            raise ValueError("New password and confirm password do not match")
+            raise ValueError(
+                "New password and confirm password do not match"
+            )
 
         if self.current_password == self.new_password:
-            raise ValueError("New password must be different from current password")
+            raise ValueError(
+                "New password must be different from current password"
+            )
 
         return self
 
 
-# Forgot Password Schema
+# =====================================================
+# PASSWORD RESET SCHEMAS
+# =====================================================
+
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
 
 
-# Reset Password Schema
 class ResetPasswordRequest(BaseModel):
     token: str = Field(..., min_length=1)
     new_password: str = Field(..., min_length=8)
@@ -84,21 +98,39 @@ class ResetPasswordRequest(BaseModel):
         return self
 
 
-# Interview Session Create Schema
+# =====================================================
+# INTERVIEW SESSION SCHEMAS
+# =====================================================
+
 class InterviewSessionCreate(BaseModel):
-    interview_type: str
-    difficulty: str
-    questions: list[dict[str, Any]] = Field(default_factory=list)
+    interview_type: str = Field(
+        ...,
+        min_length=1,
+        max_length=50,
+    )
+    difficulty: str = Field(
+        ...,
+        min_length=1,
+        max_length=30,
+    )
+    questions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=20,
+    )
 
 
-# Interview Session Update Schema
 class InterviewSessionUpdate(BaseModel):
-    answers: list[dict[str, Any]] | None = None
-    evaluation: dict[str, Any] | None = None
+    # Candidates can update their submitted answers.
+    # They cannot submit or modify evaluation scores.
+    answers: list[dict[str, Any]] | None = Field(
+        default=None,
+        max_length=20,
+    )
+
+    # Only allow the existing session lifecycle statuses.
     status: Literal["in_progress", "completed"] | None = None
 
 
-# Interview Session Response Schema
 class InterviewSessionResponse(BaseModel):
     id: int
     candidate_id: int
@@ -116,12 +148,16 @@ class InterviewSessionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-# Recruiter Interview Session Response Schema
-class RecruiterInterviewSessionResponse(InterviewSessionResponse):
+class RecruiterInterviewSessionResponse(
+    InterviewSessionResponse
+):
     candidate_name: str
     candidate_email: EmailStr
 
 
-# Admin User Management Schema
+# =====================================================
+# ADMIN SCHEMAS
+# =====================================================
+
 class AdminUserStatusUpdate(BaseModel):
     is_active: bool

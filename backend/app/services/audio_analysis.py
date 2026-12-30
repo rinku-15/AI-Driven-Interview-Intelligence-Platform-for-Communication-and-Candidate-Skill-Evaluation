@@ -1,4 +1,5 @@
 
+import os
 import re
 import shutil
 import subprocess
@@ -6,12 +7,29 @@ from pathlib import Path
 from wave import open as open_wav
 
 
-# FFmpeg executable: PATH first, then local installation fallback.
+# =========================================================
+# FFMPEG CONFIGURATION
+# =========================================================
+
+# Priority:
+# 1. FFMPEG_PATH environment variable
+# 2. FFmpeg available in system PATH
+# 3. None if unavailable
+#
+# No machine-specific hardcoded paths.
+
+_configured_ffmpeg = os.getenv("FFMPEG_PATH")
+
 FFMPEG_PATH = (
-    shutil.which("ffmpeg")
-    or r"C:\Users\any\OneDrive\Documents\Downloads\ffmpeg-9.1-essentials_build\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe"
+    _configured_ffmpeg
+    if _configured_ffmpeg and Path(_configured_ffmpeg).is_file()
+    else shutil.which("ffmpeg")
 )
 
+
+# =========================================================
+# AUDIO ANALYSIS
+# =========================================================
 
 def analyze_interview_audio(
     audio_path: str,
@@ -21,47 +39,109 @@ def analyze_interview_audio(
     hesitation_pause_seconds: float = 0.5,
 ):
     """
-    Analyze observable speech and silence patterns in an interview WAV file.
+    Analyze observable speech and silence patterns.
 
-    Silence is treated as a delivery indicator, not proof of psychological
-    hesitation or confidence.
+    Features:
+    - Audio duration
+    - Speech duration estimate
+    - Silence detection
+    - Internal pause detection
+    - Long pause detection
+    - Transcript word count
+    - Approximate speaking rate (WPM)
+
+    Important:
+    Silence and pauses are delivery indicators.
+    They do not independently measure confidence or emotion.
     """
 
     path = Path(audio_path)
 
-    if not path.exists():
+    # -----------------------------------------------------
+    # 1. VALIDATE INPUT
+    # -----------------------------------------------------
+
+    if not path.exists() or not path.is_file():
         return {
             "status": "error",
             "message": "Audio file not found.",
         }
 
-    if not FFMPEG_PATH or not Path(FFMPEG_PATH).exists():
+    if path.stat().st_size == 0:
         return {
             "status": "error",
-            "message": "FFmpeg executable not found. Check FFMPEG_PATH.",
+            "message": "Audio file is empty.",
+        }
+
+    if not FFMPEG_PATH:
+        return {
+            "status": "error",
+            "message": (
+                "FFmpeg executable not found. "
+                "Install FFmpeg or configure FFMPEG_PATH."
+            ),
+        }
+
+    if silence_threshold_db >= 0:
+        return {
+            "status": "error",
+            "message": "Silence threshold must be below 0 dB.",
+        }
+
+    if minimum_silence_seconds <= 0:
+        return {
+            "status": "error",
+            "message": "Minimum silence duration must be positive.",
+        }
+
+    if hesitation_pause_seconds <= 0:
+        return {
+            "status": "error",
+            "message": "Hesitation pause duration must be positive.",
         }
 
     try:
-        # Read exact WAV duration.
+
+        # -------------------------------------------------
+        # 2. READ WAV METADATA
+        # -------------------------------------------------
+
         with open_wav(str(path), "rb") as wav_file:
+
             sample_rate = wav_file.getframerate()
             total_frames = wav_file.getnframes()
             channels = wav_file.getnchannels()
 
-        if sample_rate <= 0:
-            raise ValueError("Invalid WAV sample rate.")
+            if wav_file.getcomptype() != "NONE":
+                raise ValueError(
+                    "Unsupported WAV compression format."
+                )
+
+        if sample_rate <= 0 or channels <= 0:
+            raise ValueError("Invalid WAV audio metadata.")
 
         duration = total_frames / sample_rate
 
-        # Detect silence intervals using FFmpeg.
+        if duration <= 0:
+            raise ValueError("Audio recording has no duration.")
+
+        # -------------------------------------------------
+        # 3. DETECT SILENCE USING FFMPEG
+        # -------------------------------------------------
+
         command = [
-            FFMPEG_PATH,
+            str(FFMPEG_PATH),
             "-hide_banner",
-            "-i", str(path),
+            "-nostats",
+            "-i",
+            str(path),
             "-af",
-            f"silencedetect=noise={silence_threshold_db}dB:"
-            f"d={minimum_silence_seconds}",
-            "-f", "null",
+            (
+                f"silencedetect=noise={silence_threshold_db}dB:"
+                f"d={minimum_silence_seconds}"
+            ),
+            "-f",
+            "null",
             "-"
         ]
 
@@ -72,9 +152,11 @@ def analyze_interview_audio(
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=300,
         )
 
         if result.returncode != 0:
+
             return {
                 "status": "error",
                 "message": "FFmpeg audio analysis failed.",
@@ -83,20 +165,29 @@ def analyze_interview_audio(
 
         output = result.stderr
 
+        # -------------------------------------------------
+        # 4. EXTRACT SILENCE INTERVALS
+        # -------------------------------------------------
+
         starts = re.findall(
-            r"silence_start:\s*([0-9.]+)", output
+            r"silence_start:\s*([0-9.]+)",
+            output,
         )
+
         ends = re.findall(
-            r"silence_end:\s*([0-9.]+)", output
+            r"silence_end:\s*([0-9.]+)",
+            output,
         )
 
         intervals = []
         end_index = 0
 
         for start_value in starts:
+
             start = float(start_value)
 
-            # Match the next silence_end after this silence_start.
+            # Find the next matching silence_end.
+
             while (
                 end_index < len(ends)
                 and float(ends[end_index]) < start
@@ -104,88 +195,196 @@ def analyze_interview_audio(
                 end_index += 1
 
             if end_index < len(ends):
+
                 end = float(ends[end_index])
                 end_index += 1
+
             else:
-                # Silence continuing until the end of the recording.
+
+                # Silence continues until recording ends.
                 end = duration
 
             start = max(0.0, min(start, duration))
             end = max(start, min(end, duration))
 
             if end > start:
+
                 intervals.append({
                     "start_seconds": round(start, 2),
                     "end_seconds": round(end, 2),
                     "duration_seconds": round(end - start, 2),
                 })
 
+        # -------------------------------------------------
+        # 5. CALCULATE SILENCE AND SPEECH DURATION
+        # -------------------------------------------------
+
         total_silence = sum(
-            item["duration_seconds"] for item in intervals
+            item["duration_seconds"]
+            for item in intervals
         )
 
-        # Exclude silence at the beginning and end when counting
-        # internal pauses between speech segments.
+        # Avoid impossible duration values due to rounding.
+        total_silence = min(total_silence, duration)
+
+        speech_duration = max(
+            0.0,
+            duration - total_silence,
+        )
+
+        silence_percentage = (
+            total_silence / duration * 100
+            if duration > 0
+            else 0.0
+        )
+
+        # -------------------------------------------------
+        # 6. INTERNAL PAUSE DETECTION
+        # -------------------------------------------------
+
+        # Exclude silence at the beginning and end.
         internal_pauses = [
-            item for item in intervals
-            if item["start_seconds"] > 0.1
-            and item["end_seconds"] < duration - 0.1
+            item
+            for item in intervals
+            if (
+                item["start_seconds"] > 0.1
+                and item["end_seconds"] < duration - 0.1
+            )
         ]
 
         long_pauses = [
-            item for item in internal_pauses
-            if item["duration_seconds"] >= hesitation_pause_seconds
+            item
+            for item in internal_pauses
+            if (
+                item["duration_seconds"]
+                >= hesitation_pause_seconds
+            )
         ]
 
-        speech_duration = max(0.0, duration - total_silence)
-
-        silence_percentage = (
-            total_silence / duration * 100 if duration else 0
-        )
-
         average_pause = (
-            sum(p["duration_seconds"] for p in internal_pauses)
-            / len(internal_pauses)
-            if internal_pauses else 0
+            sum(
+                item["duration_seconds"]
+                for item in internal_pauses
+            ) / len(internal_pauses)
+            if internal_pauses
+            else 0.0
         )
 
-        # WPM is calculated only when a transcript is supplied.
+        # -------------------------------------------------
+        # 7. TRANSCRIPT ANALYSIS
+        # -------------------------------------------------
+
         word_count = None
         speaking_rate_wpm = None
 
-        if transcript is not None:
-            words = re.findall(r"\b[\w']+\b", transcript)
+        if isinstance(transcript, str):
+
+            words = re.findall(
+                r"\b[\w']+\b",
+                transcript,
+                flags=re.UNICODE,
+            )
+
             word_count = len(words)
 
             if speech_duration > 0:
+
                 speaking_rate_wpm = round(
-                    word_count / speech_duration * 60, 2
+                    (word_count / speech_duration) * 60,
+                    2,
                 )
+
+        # -------------------------------------------------
+        # 8. BUILD RESULT
+        # -------------------------------------------------
 
         return {
             "status": "success",
-            "audio_duration_seconds": round(duration, 2),
+
+            "audio_duration_seconds": round(
+                duration, 2
+            ),
+
             "sample_rate": sample_rate,
+
             "channels": channels,
-            "speech_duration_seconds": round(speech_duration, 2),
-            "total_silence_seconds": round(total_silence, 2),
-            "silence_percentage": round(silence_percentage, 2),
-            "total_internal_pauses": len(internal_pauses),
-            "long_pause_count": len(long_pauses),
-            "average_internal_pause_seconds": round(average_pause, 2),
+
+            "speech_duration_seconds": round(
+                speech_duration, 2
+            ),
+
+            "total_silence_seconds": round(
+                total_silence, 2
+            ),
+
+            "silence_percentage": round(
+                silence_percentage, 2
+            ),
+
+            "total_internal_pauses": len(
+                internal_pauses
+            ),
+
+            "long_pause_count": len(
+                long_pauses
+            ),
+
+            "average_internal_pause_seconds": round(
+                average_pause, 2
+            ),
+
             "internal_pause_details": internal_pauses,
+
             "long_pause_details": long_pauses,
+
             "transcript_word_count": word_count,
+
             "speaking_rate_wpm": speaking_rate_wpm,
+
             "limitations": [
-                "Silence detection identifies low-volume intervals, not necessarily hesitation.",
-                "Background noise and microphone quality can affect silence detection.",
-                "Speaking rate requires a transcript and is an approximate measurement.",
-                "Pauses alone cannot establish psychological confidence."
-            ]
+                (
+                    "Silence detection identifies low-volume "
+                    "intervals, not necessarily hesitation."
+                ),
+                (
+                    "Background noise and microphone quality "
+                    "can affect silence detection."
+                ),
+                (
+                    "Speaking rate requires a transcript and "
+                    "is an approximate measurement."
+                ),
+                (
+                    "Pauses alone cannot establish psychological "
+                    "confidence or emotion."
+                ),
+                (
+                    "Speaking rate is calculated using estimated "
+                    "speech duration and may vary with detection accuracy."
+                ),
+            ],
+        }
+
+    # -----------------------------------------------------
+    # 9. ERROR HANDLING
+    # -----------------------------------------------------
+
+    except subprocess.TimeoutExpired:
+
+        return {
+            "status": "error",
+            "message": "Audio analysis timed out.",
+        }
+
+    except FileNotFoundError:
+
+        return {
+            "status": "error",
+            "message": "FFmpeg executable or audio file not found.",
         }
 
     except Exception as exc:
+
         return {
             "status": "error",
             "message": str(exc),

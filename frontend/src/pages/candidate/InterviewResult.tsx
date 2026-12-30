@@ -20,7 +20,10 @@ import {
   Sparkles,
   TrendingUp,
   Lightbulb,
+  Download,
 } from "lucide-react";
+import { jsPDF } from "jspdf";
+import autoTable from "jspdf-autotable";
 
 import type {
   GenerateInterviewQuestionsResponse,
@@ -89,9 +92,85 @@ type SavedSession = Awaited<
   ReturnType<typeof getInterviewSession>
 >;
 
+type PersistedInterviewEvaluation = NonNullable<
+  SavedSession["evaluation"]
+>;
+
 /* ==========================================
    MAIN COMPONENT
 ========================================== */
+
+const normalizeCommunicationAnalysis = (response: any) => {
+  const data = response?.communication_analysis ?? response ?? {};
+  const feedback = data.ai_feedback ?? {};
+
+  const toNumber = (value: unknown, fallback = 0): number => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+
+  const toFeedbackText = (value: unknown): string => {
+    if (Array.isArray(value)) return value.join(" ");
+    return typeof value === "string" ? value : "";
+  };
+
+  return {
+    ...data,
+    communication_score:
+      data.communication_score == null
+        ? null
+        : toNumber(data.communication_score),
+    total_words: toNumber(data.total_words),
+    filler_count: toNumber(
+      data.total_filler_words ?? data.filler_count
+    ),
+    filler_percentage: toNumber(data.filler_percentage),
+    vocabulary_variety: toNumber(data.vocabulary_variety),
+    filler_words:
+      data.filler_breakdown ?? data.filler_words ?? {},
+    strengths: data.strengths ?? [],
+    suggestions: data.suggestions ?? [],
+    grammar_feedback: toFeedbackText(
+      feedback.grammar_feedback ?? data.grammar_feedback
+    ),
+    clarity_feedback: toFeedbackText(
+      feedback.clarity_feedback ?? data.clarity_feedback
+    ),
+    improved_expressions:
+      feedback.improved_expression ??
+      data.improved_expressions ??
+      [],
+    overall_feedback:
+      feedback.overall_feedback ??
+      data.overall_feedback ??
+      "",
+  };
+};
+
+const normalizeInterviewEvaluation = (
+  data: PersistedInterviewEvaluation | null
+): InterviewEvaluationResponse | null => {
+  if (!data) return null;
+
+  return {
+    ...data,
+    overall_score: data.overall_score ?? 0,
+    rating: data.rating ?? "Needs Improvement",
+    category_scores: {
+      communication: data.category_scores?.communication ?? 0,
+      confidence: data.category_scores?.confidence ?? null,
+      technical_relevance:
+        data.category_scores?.technical_relevance ?? 0,
+      professionalism: data.category_scores?.professionalism ?? 0,
+    },
+    question_evaluations: data.question_evaluations ?? [],
+    skill_wise_scores: data.skill_wise_scores ?? {},
+    overall_strengths: data.overall_strengths ?? [],
+    areas_to_improve: data.areas_to_improve ?? [],
+    recommendations: data.recommendations ?? [],
+  };
+};
+
 
 function InterviewResult() {
   const location = useLocation();
@@ -173,17 +252,31 @@ function InterviewResult() {
 
         if (session.evaluation) {
           const savedEvaluation = session.evaluation as
-            InterviewEvaluationResponse & {
+            PersistedInterviewEvaluation & {
               communication_analysis?: CommunicationAnalysisResponse;
               video_analysis?: VideoAnalysisExtended;
               audio_analysis?: AudioAnalysisResponse;
             };
 
-          setEvaluation(savedEvaluation);
+          const hasAnswerEvaluation = Boolean(
+            savedEvaluation.category_scores &&
+            Array.isArray(savedEvaluation.question_evaluations)
+          );
+
+          if (hasAnswerEvaluation) {
+            const normalizedEvaluation =
+              normalizeInterviewEvaluation(session.evaluation);
+
+            if (normalizedEvaluation) {
+              setEvaluation(normalizedEvaluation);
+            }
+          }
 
           if (savedEvaluation.communication_analysis) {
             setCommunicationAnalysis(
-              savedEvaluation.communication_analysis
+              normalizeCommunicationAnalysis(
+                savedEvaluation.communication_analysis
+              )
             );
           }
 
@@ -202,8 +295,8 @@ function InterviewResult() {
 
         setEvaluationError(
           error?.response?.data?.detail ||
-            error?.message ||
-            "Failed to load interview result."
+          error?.message ||
+          "Failed to load interview result."
         );
       } finally {
         if (isMounted) {
@@ -227,39 +320,39 @@ function InterviewResult() {
     result?.interview ||
     (savedSession
       ? {
-          message: "Interview session restored",
-          candidate_id: savedSession.candidate_id,
-          resume_id: 0,
-          difficulty: savedSession.difficulty as
-            | "easy"
-            | "medium"
-            | "hard",
-          question_type: savedSession.interview_type as
-            | "technical"
-            | "behavioral"
-            | "mixed",
-          total_questions: savedSession.questions?.length || 0,
-          questions: savedSession.questions || [],
-        }
+        message: "Interview session restored",
+        candidate_id: savedSession.candidate_id,
+        resume_id: 0,
+        difficulty: savedSession.difficulty as
+          | "easy"
+          | "medium"
+          | "hard",
+        question_type: savedSession.interview_type as
+          | "technical"
+          | "behavioral"
+          | "mixed",
+        total_questions: savedSession.questions?.length || 0,
+        questions: savedSession.questions || [],
+      }
       : undefined);
 
   const answers =
     result?.answers ||
     (savedSession?.answers
       ? Object.fromEntries(
-          savedSession.answers.map((item) => [
-            item.question_number - 1,
-            item.answer,
-          ])
-        )
+        savedSession.answers.map((item) => [
+          item.question_number - 1,
+          item.answer?.trim() || item.spoken_transcript?.trim() || "",
+        ])
+      )
       : {});
 
   const totalQuestions = interview?.questions.length || 0;
 
   const answeredQuestions = interview
     ? interview.questions.filter(
-        (_, index) => (answers[index] || "").trim().length > 0
-      ).length
+      (_, index) => (answers[index] || "").trim().length > 0
+    ).length
     : 0;
 
   const unansweredQuestions = totalQuestions - answeredQuestions;
@@ -296,9 +389,15 @@ function InterviewResult() {
             question.expected_answer_points?.length
               ? question.expected_answer_points
               : [
-                  "Provide a correct and relevant explanation of the concept.",
-                ],
-          answer: (answers[index] || "").trim(),
+                "Provide a correct and relevant explanation of the concept.",
+              ],
+          answer: (
+            answers[index] ||
+            savedSession?.answers?.find(
+              (item) => item.question_number === (question.question_number ?? index + 1)
+            )?.spoken_transcript ||
+            ""
+          ).trim(),
         })),
       };
 
@@ -349,7 +448,9 @@ function InterviewResult() {
       const response =
         await analyzeInterviewCommunication(sessionId);
 
-      setCommunicationAnalysis(response);
+      setCommunicationAnalysis(
+        normalizeCommunicationAnalysis(response)
+      );
     } catch (error: any) {
       console.error("Communication analysis error:", error);
 
@@ -395,7 +496,7 @@ function InterviewResult() {
         analysisResponse.audio_analysis ?? null
       );
 
-    
+
     } catch (error: any) {
       console.error("Video/audio analysis error:", error);
 
@@ -405,7 +506,7 @@ function InterviewResult() {
         typeof detail === "string"
           ? detail
           : error?.message ||
-              "Video analysis could not be completed."
+          "Video analysis could not be completed."
       );
 
       hasStartedVideoAnalysis.current = false;
@@ -425,8 +526,19 @@ function InterviewResult() {
 
     if (savedSession.status !== "completed") return;
 
-    if (savedSession.evaluation) {
-      setEvaluation(savedSession.evaluation);
+    const savedEvaluation = savedSession.evaluation;
+    const hasAnswerEvaluation = Boolean(
+      savedEvaluation?.category_scores &&
+      Array.isArray(savedEvaluation.question_evaluations)
+    );
+
+    if (hasAnswerEvaluation) {
+      const normalizedEvaluation =
+        normalizeInterviewEvaluation(savedEvaluation);
+
+      if (normalizedEvaluation) {
+        setEvaluation(normalizedEvaluation);
+      }
       return;
     }
 
@@ -448,8 +560,8 @@ function InterviewResult() {
 
     const savedEvaluation = savedSession.evaluation as
       | (InterviewEvaluationResponse & {
-          communication_analysis?: CommunicationAnalysisResponse;
-        })
+        communication_analysis?: CommunicationAnalysisResponse;
+      })
       | null;
 
     if (savedEvaluation?.communication_analysis) {
@@ -477,36 +589,40 @@ function InterviewResult() {
   ========================================== */
 
   useEffect(() => {
-    if (isLoadingSession || !savedSession || !sessionId) return;
+  if (isLoadingSession || !savedSession || !sessionId) return;
 
-    if (savedSession.status !== "completed") return;
+  if (savedSession.status !== "completed") return;
 
-    const savedEvaluation = savedSession.evaluation as
-      | (InterviewEvaluationResponse & {
-          video_analysis?: VideoAnalysisExtended;
-          audio_analysis?: AudioAnalysisResponse;
-        })
-      | null;
+  const savedEvaluation = savedSession.evaluation as
+    | (InterviewEvaluationResponse & {
+        video_analysis?: VideoAnalysisExtended;
+        audio_analysis?: AudioAnalysisResponse;
+      })
+    | null;
 
-    if (
-      savedEvaluation?.video_analysis ||
-      savedEvaluation?.audio_analysis
-    ) {
-      if (savedEvaluation.video_analysis) {
-        setVideoAnalysis(savedEvaluation.video_analysis);
-      }
+  // Restore saved analysis data independently.
+  if (savedEvaluation?.video_analysis) {
+    setVideoAnalysis(savedEvaluation.video_analysis);
+  }
 
-      if (savedEvaluation.audio_analysis) {
-        setAudioAnalysis(savedEvaluation.audio_analysis);
-      }
+  if (savedEvaluation?.audio_analysis) {
+    setAudioAnalysis(savedEvaluation.audio_analysis);
+  }
 
-      return;
-    }
+  // Both analyses already exist, so no need to run again.
+  if (
+    savedEvaluation?.video_analysis &&
+    savedEvaluation?.audio_analysis
+  ) {
+    return;
+  }
 
-    if (hasStartedVideoAnalysis.current) return;
+  // Prevent duplicate analysis requests.
+  if (hasStartedVideoAnalysis.current) return;
 
-    runVideoAnalysis();
-  }, [isLoadingSession, savedSession, sessionId]);
+  // Run analysis if either video or audio analysis is missing.
+  runVideoAnalysis();
+}, [isLoadingSession, savedSession, sessionId]);
 
   /* ==========================================
      SCORE HELPERS
@@ -534,6 +650,177 @@ function InterviewResult() {
       />
     </div>
   );
+
+  /* ==========================================
+     DOWNLOAD INTERVIEW REPORT (PDF)
+  ========================================== */
+
+  const handleDownloadReport = () => {
+    const doc = new jsPDF({ unit: "mm", format: "a4" });
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const margin = 14;
+    const safeText = (value: unknown, fallback = "Not available") =>
+      value === null || value === undefined || String(value).trim() === ""
+        ? fallback
+        : String(value);
+    const getLastTableY = () =>
+      (doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 50;
+
+    doc.setFillColor(15, 118, 110);
+    doc.rect(0, 0, pageWidth, 34, "F");
+    doc.setTextColor(255, 255, 255);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(19);
+    doc.text("SmartHire AI", margin, 15);
+    doc.setFontSize(11);
+    doc.setFont("helvetica", "normal");
+    doc.text("Interview Performance Report", margin, 24);
+    doc.setTextColor(40, 50, 65);
+    doc.setFontSize(9);
+    doc.text(`Session ID: ${safeText(sessionId)}`, margin, 42);
+    doc.text(`Generated: ${new Date().toLocaleString()}`, pageWidth - margin, 42, { align: "right" });
+
+    autoTable(doc, {
+      startY: 49,
+      head: [["Interview Summary", "Result"]],
+      body: [
+        ["Difficulty", safeText(currentInterview.difficulty)],
+        ["Question type", safeText(currentInterview.question_type)],
+        ["Total questions", String(totalQuestions)],
+        ["Answered", String(answeredQuestions)],
+        ["Unanswered", String(unansweredQuestions)],
+        ["Completion", `${totalQuestions ? Math.round((answeredQuestions / totalQuestions) * 100) : 0}%`],
+        ["Overall score", evaluation ? `${Math.round(evaluation.overall_score)}/100` : "Pending"],
+        ["Overall rating", evaluation ? safeText(evaluation.rating) : "Pending"],
+      ],
+      theme: "grid",
+      headStyles: { fillColor: [15, 118, 110] },
+      styles: { fontSize: 9, cellPadding: 2.5 },
+      margin: { left: margin, right: margin },
+    });
+
+    if (evaluation) {
+      const categories = evaluation.category_scores;
+      autoTable(doc, {
+        startY: getLastTableY() + 8,
+        head: [["Category", "Score"]],
+        body: [
+          ["Communication", `${categories.communication}/100`],
+          ["Technical relevance", `${categories.technical_relevance}/100`],
+          ["Professionalism", `${categories.professionalism}/100`],
+          ["Confidence", categories.confidence == null ? "Not evaluated" : `${categories.confidence}/100`],
+        ],
+        theme: "grid",
+        headStyles: { fillColor: [15, 118, 110] },
+        styles: { fontSize: 9, cellPadding: 2.5 },
+        margin: { left: margin, right: margin },
+      });
+
+      const questionRows = currentInterview.questions.map((question, index) => {
+        const savedAnswer = savedSession?.answers?.find(
+          (item) => item.question_number === (question.question_number ?? index + 1)
+        );
+        const answer = answers[index] || savedAnswer?.typed_answer || savedAnswer?.spoken_transcript || savedAnswer?.answer || "Not answered";
+        const questionEval = evaluation.question_evaluations?.find(
+          (item) => item.question_number === (question.question_number ?? index + 1)
+        );
+        return [
+          String(question.question_number ?? index + 1),
+          question.question,
+          answer,
+          questionEval ? `${questionEval.score}/100 (${questionEval.verdict})\n${questionEval.feedback}` : "Not evaluated",
+        ];
+      });
+
+      autoTable(doc, {
+        startY: getLastTableY() + 8,
+        head: [["#", "Question", "Candidate answer", "AI score & feedback"]],
+        body: questionRows,
+        theme: "grid",
+        headStyles: { fillColor: [23, 37, 84] },
+        styles: { fontSize: 7.5, cellPadding: 2.2, overflow: "linebreak" },
+        columnStyles: { 0: { cellWidth: 8 }, 1: { cellWidth: 48 }, 2: { cellWidth: 58 }, 3: { cellWidth: 66 } },
+        margin: { left: margin, right: margin },
+      });
+
+      const addListTable = (heading: string, values: string[]) => {
+        if (!values?.length) return;
+        autoTable(doc, {
+          startY: getLastTableY() + 8,
+          head: [[heading]],
+          body: values.map((value) => [value]),
+          theme: "grid",
+          headStyles: { fillColor: [15, 118, 110] },
+          styles: { fontSize: 8.5, cellPadding: 2.5 },
+          margin: { left: margin, right: margin },
+        });
+      };
+      addListTable("Overall strengths", evaluation.overall_strengths || []);
+      addListTable("Areas to improve", evaluation.areas_to_improve || []);
+      addListTable("AI recommendations", evaluation.recommendations || []);
+    }
+
+    if (communicationAnalysis) {
+      autoTable(doc, {
+        startY: getLastTableY() + 8,
+        head: [["Spoken communication analysis", "Value"]],
+        body: [
+          ["Communication score", safeText(communicationAnalysis.communication_score, "Not available")],
+          ["Total words", safeText(communicationAnalysis.total_words)],
+          ["Filler count", safeText(communicationAnalysis.filler_count)],
+          ["Vocabulary variety", safeText(communicationAnalysis.vocabulary_variety)],
+          ["Feedback", safeText(communicationAnalysis.overall_feedback)],
+        ],
+        theme: "grid", headStyles: { fillColor: [15, 118, 110] },
+        styles: { fontSize: 8, cellPadding: 2.5 }, margin: { left: margin, right: margin },
+      });
+    }
+
+    if (videoAnalysis) {
+      autoTable(doc, {
+        startY: getLastTableY() + 8,
+        head: [["Video analysis", "Value"]],
+        body: [
+          ["Duration (seconds)", safeText(videoAnalysis.duration_seconds)],
+          ["Face visibility", safeText(videoAnalysis.face_visibility_percentage)],
+          ["Face position stability", safeText(videoAnalysis.face_position_stability_score)],
+          ["Detected frames", safeText(videoAnalysis.detected_frames)],
+          ["Sampled frames", safeText(videoAnalysis.sampled_frames)],
+          ["Limitations", (videoAnalysis.limitations || []).join("; ") || "Not specified"],
+        ],
+        theme: "grid", headStyles: { fillColor: [15, 118, 110] },
+        styles: { fontSize: 8, cellPadding: 2.5 }, margin: { left: margin, right: margin },
+      });
+    }
+
+    if (audioAnalysis) {
+      autoTable(doc, {
+        startY: getLastTableY() + 8,
+        head: [["Audio analysis", "Value"]],
+        body: [
+          ["Audio duration", safeText(audioAnalysis.audio_duration_seconds)],
+          ["Speech duration", safeText(audioAnalysis.speech_duration_seconds)],
+          ["Silence percentage", safeText(audioAnalysis.silence_percentage)],
+          ["Internal pauses", safeText(audioAnalysis.total_internal_pauses)],
+          ["Long pauses", safeText(audioAnalysis.long_pause_count)],
+          ["Average pause (seconds)", safeText(audioAnalysis.average_internal_pause_seconds)],
+          ["Speaking rate (WPM)", safeText(audioAnalysis.speaking_rate_wpm)],
+        ],
+        theme: "grid", headStyles: { fillColor: [15, 118, 110] },
+        styles: { fontSize: 8, cellPadding: 2.5 }, margin: { left: margin, right: margin },
+      });
+    }
+
+    const pageCount = doc.getNumberOfPages();
+    for (let page = 1; page <= pageCount; page += 1) {
+      doc.setPage(page);
+      doc.setFontSize(8);
+      doc.setTextColor(120, 130, 140);
+      doc.text(`SmartHire AI | Page ${page} of ${pageCount}`, pageWidth - margin, 287, { align: "right" });
+    }
+
+    doc.save(`SmartHire_AI_Interview_Report_${sessionId || "result"}.pdf`);
+  };
 
   /* ==========================================
      LOADING SCREEN
@@ -642,6 +929,15 @@ function InterviewResult() {
             Your AI mock interview has been completed. Review your answers
             and AI-powered performance evaluation below.
           </p>
+
+          <button
+            type="button"
+            onClick={handleDownloadReport}
+            className="inline-flex items-center justify-center gap-2 mt-5 bg-teal-700 hover:bg-teal-800 text-white px-5 py-3 rounded-xl font-semibold shadow-sm transition-colors"
+          >
+            <Download size={18} />
+            Download Report (PDF)
+          </button>
         </div>
 
         {/* INTERVIEW STATISTICS */}
@@ -696,8 +992,8 @@ function InterviewResult() {
               <p className="font-semibold text-slate-800">
                 {totalQuestions > 0
                   ? Math.round(
-                      (answeredQuestions / totalQuestions) * 100
-                    )
+                    (answeredQuestions / totalQuestions) * 100
+                  )
                   : 0}
                 %
               </p>
@@ -709,11 +1005,10 @@ function InterviewResult() {
               <div
                 className="h-full bg-teal-600 rounded-full"
                 style={{
-                  width: `${
-                    totalQuestions > 0
+                  width: `${totalQuestions > 0
                       ? (answeredQuestions / totalQuestions) * 100
                       : 0
-                  }%`,
+                    }%`,
                 }}
               />
             </div>
@@ -878,7 +1173,7 @@ function InterviewResult() {
               </p>
 
               {evaluation.skill_wise_scores &&
-              Object.keys(evaluation.skill_wise_scores).length > 0 ? (
+                Object.keys(evaluation.skill_wise_scores).length > 0 ? (
                 <div className="space-y-6">
                   {Object.entries(evaluation.skill_wise_scores).map(
                     ([skill, details]) => (
@@ -1548,7 +1843,7 @@ function InterviewResult() {
 
           {/* AUDIO NOT AVAILABLE */}
 
-          {!audioAnalysis && (
+          {!audioAnalysis && !isAnalyzingVideo && (
             <div className="bg-slate-50 rounded-xl p-5 text-center">
               <p className="text-sm text-slate-600">
                 Audio analysis is not available yet. Run interview video
