@@ -7,10 +7,9 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.34.0
 
-# Database - PostgreSQL + SQLAlchemy
-psycopg[binary]>=3.2.0
+# Database
 SQLAlchemy>=2.0.36
-psycopg2-binary>=2.9.10
+psycopg[binary]>=3.2.0
 
 # Environment Variables
 python-dotenv>=1.0.1
@@ -25,26 +24,23 @@ pydantic[email]>=2.10.0
 email-validator>=2.2.0
 python-multipart>=0.0.20
 
-# AI Integration - Google Gemini
-google-generativeai>=0.8.3
-
-# AI Integration - Groq
+# AI Integration
+google-genai>=1.0.0
 groq>=0.13.0
 
 # Resume / PDF Processing
+pypdf>=5.1.0
 PyPDF2>=3.0.1
 pdfplumber>=0.11.4
 
 # Video Processing and Computer Vision
-
 numpy>=2.0.0
+opencv-python-headless>=4.10.0
+mediapipe==1.4.0
 
 # HTTP Requests
 requests>=2.32.3
 httpx>=0.28.1
 
-
-# Date and Time Utilities
+# Date and Time
 python-dateutil>=2.9.0
-
-mediapipe==1.4.0
