@@ -56,11 +56,15 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        # Local development
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:5174",
         "http://127.0.0.1:5174",
+
+        # Vercel production frontend
         "https://smarthire-ai-frontend-orcin.vercel.app",
+        "https://smarthire-ai-frontend-2epcxgnbp-15ems.vercel.app",
     ],
     allow_credentials=True,
     allow_methods=["*"],
